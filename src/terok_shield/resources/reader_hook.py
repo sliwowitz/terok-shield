@@ -4,10 +4,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """OCI hook: spawn / reap the per-container NFLOG reader.
 
-Soft-fails on every error path: a missing reader script, an
-unreachable session bus, or a failed Popen all log and return
-normally so the container still starts.  The clearance UI degrades
-gracefully to "no events, no desktop notifications" in those cases.
+Soft-fails on every error path: a missing reader script or a failed
+Popen logs and returns normally so the container still starts.
+Events use a Unix socket; reader startup does not require a session
+bus or a desktop notifier.
 
 Stdlib-only by design, except for a sibling-module import of
 ``_oci_state`` shipped to the same hooks directory at install time.
@@ -43,8 +43,8 @@ def main() -> None:
 
     Returns ``None`` unconditionally — the bridge path is soft-fail by
     contract: container start must never be blocked by a missing
-    reader, an unreachable session bus, a corrupt OCI state JSON, or a
-    failed Popen.  ``sys.exit(None)`` (the call site below) exits 0,
+    reader, a corrupt OCI state JSON, or a failed Popen.
+    ``sys.exit(None)`` (the call site below) exits 0,
     which is exactly the OCI-hook signal we want.  (Compare
     ``nft_hook.main()``, which *does* return ``int`` because the nft
     path is fail-closed.)
@@ -120,11 +120,9 @@ def _spawn_reader(
 ) -> None:
     """Start the NFLOG reader for *container_id* as a detached child.
 
-    No-op when the reader script is missing (``--no-dbus-bridge``
-    installs) or the operator's session bus is unreachable (headless
-    host).  Safe to call repeatedly — a second call while the prior
-    reader is still alive is treated as a no-op via the ``reader.pid``
-    liveness check.
+    No-op when the reader script is missing or the prior reader is
+    still alive.  Socket emission works on headless hosts without a
+    session bus; the child inherits the hook's environment.
 
     *dossier* — orchestrator-supplied identity fields
     (``container_name``, ``project``, ``task``, ``meta_path``, …)
@@ -149,14 +147,9 @@ def _spawn_reader(
             f"terok-shield bridge hook: nflog-reader missing at {reader} — rerun `terok setup`"
         )
         return
-    bus = _session_bus_address()
-    if bus is None:
-        _oci_state.log("terok-shield bridge hook: no session bus reachable — skipping reader")
-        return
     pid_file = sd / _READER_PID_NAME
     if _reader_alive(pid_file):
         return  # idempotent respawn
-    env = {**os.environ, "DBUS_SESSION_BUS_ADDRESS": bus}
     # Keep the reader's stderr capturable — a silent /dev/null here
     # means any startup crash (nsenter failure, missing binary, NFLOG
     # bind denial) leaves the operator with a live pid file and nothing
@@ -182,7 +175,6 @@ def _spawn_reader(
                 f"--annotations={annotations_json}",
                 f"--container-id={full_container_id}",
             ],
-            env=env,
             stdin=subprocess.DEVNULL,
             stdout=err_fh,
             stderr=err_fh,
@@ -335,23 +327,6 @@ _READER_SCRIPT_PATH: str = "__READER_SCRIPT_PATH__"
 def _reader_script_path() -> Path:
     """Return the path the installer baked into this hook copy."""
     return Path(_READER_SCRIPT_PATH)
-
-
-def _session_bus_address() -> str | None:
-    """Locate the operator's D-Bus session bus, or ``None`` for headless.
-
-    Probes the *host* UID's runtime dir rather than the namespaced
-    ``os.getuid()``: the hook runs in ``NS_ROOTLESS`` where our UID is
-    0 but the real session bus lives at ``/run/user/<host-uid>/bus``.
-    """
-    addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
-    if addr:
-        return addr
-    uid = _oci_state.outer_host_uid()
-    path = Path(f"/run/user/{uid}/bus")
-    if path.exists():
-        return f"unix:path={path}"
-    return None
 
 
 if __name__ == "__main__":  # pragma: no cover
