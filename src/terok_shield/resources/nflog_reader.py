@@ -66,6 +66,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
+from uuid import uuid4
 
 _log = logging.getLogger("terok-shield.nflog-reader")
 
@@ -544,6 +545,9 @@ class ReaderSession:
         self._last_emit: dict[str, float] = {}
         self._last_audit: dict[str, float] = {}
         self._pruned_at = float("-inf")
+        # Avoid collisions with requests retained after this reader restarts.
+        # This nonce identifies a producer, not a container run or authority.
+        self._request_nonce = uuid4().hex
         self._next_id = 1
         self._stop_requested = False
 
@@ -626,7 +630,7 @@ class ReaderSession:
         if audit_fresh and self._append_audit_record(event, domain, dossier):
             self._last_audit[dedup_key] = now
         if emit_fresh:
-            request_id = f"{self._container}:{self._next_id}"
+            request_id = f"{self._request_nonce}:{self._next_id}"
             self._next_id += 1
             if self._emit_connection_blocked(event, domain, request_id, dossier):
                 self._last_emit[dedup_key] = now
@@ -900,14 +904,16 @@ class SocketEmitter:
     def _send(self, payload: dict) -> bool:
         """Serialise *payload* to a JSON line and push it to the hub socket.
 
-        Returns ``True`` on successful send, ``False`` when the hub
-        swallowed neither a fresh nor a reconnected attempt.  One
+        Returns ``True`` on a completed socket write, not a hub acknowledgement;
+        this transport has no durable-delivery guarantee. Returns ``False``
+        when neither a fresh nor a reconnected write succeeds. One
         reconnect is tried automatically: a hub restart leaves our
         cached socket fd dangling, so the first write fails with
         ``BrokenPipeError`` / ``ConnectionResetError``; reopening
         against the (now fresh) socket file lets the same event land
         on the new hub instead of being silently lost to
-        ``_maybe_emit``'s dedup window.
+        ``_maybe_emit``'s dedup window. This reconnect resends the same frame
+        and request ID; a later fresh NFLOG emission gets a new request ID.
         """
         line = (json.dumps(payload, separators=(",", ":")) + "\n").encode()
         for attempt in (1, 2):
