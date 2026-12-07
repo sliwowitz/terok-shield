@@ -72,8 +72,8 @@ from ..nft.rules import (
     add_deny_elements_dual,
     add_elements_dual,
     add_override_elements_dual,
+    allow_ip_elements,
     arm_bypass_window,
-    delete_deny_elements_dual,
     disarm_bypass_window,
     flush_override_sets,
     parse_set_elements,
@@ -925,10 +925,13 @@ class HookMode:
             raise refusal
 
         tier = bundle.read_dns_tier()
-        lift_deny = delete_deny_elements_dual([ip]) if ip in bundle.read_live_denied_ips() else ""
         self._runner.nft_via_nsenter(
             container,
-            stdin=lift_deny + add_elements_dual([ip], permanent=tier is not None and tier.live),
+            stdin=allow_ip_elements(
+                ip,
+                permanent=tier is not None and tier.live,
+                clear_deny=ip in bundle.read_live_denied_ips(),
+            ),
         )
         bundle.overlay_set("+", ip)
 

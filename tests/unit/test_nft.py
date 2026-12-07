@@ -35,6 +35,7 @@ from terok_shield.nft.rules import (
     add_elements,
     add_elements_dual,
     add_override_elements_dual,
+    allow_ip_elements,
     arm_bypass_window,
     delete_deny_elements_dual,
     disarm_bypass_window,
@@ -1625,3 +1626,35 @@ def test_parse_window_expiry_reads_a_listing_cut_short() -> None:
 def test_parse_window_expiry_without_a_window_set(output: str) -> None:
     """No table, or a table without the window set, reads as no window."""
     assert parse_window_expiry(output) is None
+
+
+@pytest.mark.parametrize("ip,family", [(TEST_IP1, "v4"), (IPV6_CLOUDFLARE, "v6")])
+@pytest.mark.parametrize("permanent", [True, False])
+@pytest.mark.parametrize("clear_deny", [True, False])
+def test_allow_batch_removes_exact_deny_and_recreates_allow(
+    ip: str, family: str, permanent: bool, clear_deny: bool
+) -> None:
+    """One atomic batch clears an exact deny and resets a learned timeout."""
+    allow_set, deny_set = f"t40_project_allow_{family}", f"t20_security_deny_{family}"
+    timeout = " timeout 0s" if permanent else ""
+    lifted = (
+        [
+            f"add element {NFT_TABLE} {deny_set} {{ {ip} }}",
+            f"delete element {NFT_TABLE} {deny_set} {{ {ip} }}",
+        ]
+        if clear_deny
+        else []
+    )
+    assert allow_ip_elements(
+        ip, permanent=permanent, clear_deny=clear_deny
+    ).splitlines() == lifted + [
+        f"add element {NFT_TABLE} {allow_set} {{ {ip} }}",
+        f"delete element {NFT_TABLE} {allow_set} {{ {ip} }}",
+        f"add element {NFT_TABLE} {allow_set} {{ {ip}{timeout} }}",
+    ]
+
+
+def test_allow_batch_rejects_invalid_ip() -> None:
+    """The allow builder never silently drops an invalid address."""
+    with pytest.raises(ValueError):
+        allow_ip_elements("invalid; flush ruleset")

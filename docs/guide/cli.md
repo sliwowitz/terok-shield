@@ -230,6 +230,9 @@ runtime deny, never an unrecorded kernel deny or a mandatory security rule.
 If a DNS restart failed, recover the container's DNS first; a missing DNS
 process is an error, not a successful no-op.
 
+Live allow replaces an exact learned entry in one nft transaction, so an
+explicit permanent allow does not retain the learned entry's expiry.
+
 Live allow does not split or subtract CIDRs. An overlapping range in either
 set can make the operation fail, including undoing a host deny inside an
 allowed CIDR. Adjust the range policy and rebuild the shield in that case;

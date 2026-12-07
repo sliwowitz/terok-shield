@@ -571,6 +571,26 @@ class RulesetBuilder:
 # ── Set operations ──────────────────────────────────────
 
 
+def allow_ip_elements(ip: str, *, permanent: bool = False, clear_deny: bool = False) -> str:
+    """Replace an exact IP allow and its learned timeout in one nft transaction.
+
+    Clear an exact deny only when the caller identifies it as operator-owned
+    through ``clear_deny``. Add/delete tolerates an absent or identical element,
+    not an overlapping CIDR; range conflicts propagate as errors.
+    """
+    ip = safe_ip(ip)
+    family = "v4" if _is_v4(ip) else "v6"
+    deny_set = f"{TIER_SECURITY_DENY}_{family}"
+    allow_set = f"{TIER_PROJECT_ALLOW}_{family}"
+    lift_deny = add_elements(deny_set, [ip]) + delete_elements(deny_set, [ip]) if clear_deny else ""
+    return (
+        lift_deny
+        + add_elements(allow_set, [ip])
+        + delete_elements(allow_set, [ip])
+        + add_elements(allow_set, [ip], timeout_zero=permanent)
+    )
+
+
 def add_elements_dual(ips: list[str], *, permanent: bool = False) -> str:
     """Add IPs to the tier-40 project-allow sets, split by address family.
 
