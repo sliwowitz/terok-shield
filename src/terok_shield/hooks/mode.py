@@ -106,7 +106,7 @@ from ..state import (
     read_name_resolution,
     write_name_resolution,
 )
-from ..util import is_ip, is_ipv4
+from ..util import is_ip
 from .install import HooksInstaller
 
 logger = logging.getLogger(__name__)
@@ -808,14 +808,17 @@ class HookMode:
         line so future IP rotations of *domain* are auto-populated.  The
         IP-level allow (nft set update) is handled separately by ``allow_ip()``.
 
-        No-op when the container runs no dnsmasq (the static IP-level allow
-        already happened via ``allow_ip()``).
+        No-op on tiers without dnsmasq (the static IP-level allow already
+        happened via ``allow_ip()``). A missing expected DNS process raises.
         """
         sd = self._config.state_dir.resolve()
         if not _runs_dnsmasq(sd):
             return
         StateBundle(sd).overlay_set("+", domain)
-        self._reload_dnsmasq(container, sd)
+        if not self._reload_dnsmasq(container, sd):
+            raise RuntimeError(
+                "dnsmasq PID is missing — container DNS is broken. Restart the container to recover."
+            )
 
     def deny_domain(self, container: str, domain: str) -> None:
         """Record ``-domain`` in the runtime overlay and reload dnsmasq.
@@ -825,13 +828,16 @@ class HookMode:
         deny fails fast in the DNS plane instead of timing out against the
         filter.
 
-        No-op when the container runs no dnsmasq.
+        No-op on tiers without dnsmasq. A missing expected DNS process raises.
         """
         sd = self._config.state_dir.resolve()
         if not _runs_dnsmasq(sd):
             return
         StateBundle(sd).overlay_set("-", domain)
-        self._reload_dnsmasq(container, sd)
+        if not self._reload_dnsmasq(container, sd):
+            raise RuntimeError(
+                "dnsmasq PID is missing — container DNS is broken. Restart the container to recover."
+            )
 
     def _reload_dnsmasq(self, container: str, state_dir: Path) -> bool:
         """Regenerate the dnsmasq config and restart dnsmasq to load it.
@@ -918,27 +924,12 @@ class HookMode:
         if (refusal := bundle.read_security_tier().refusal(ip)) is not None:
             raise refusal
 
-        # Un-deny: lift the operator's own runtime deny of this address.
-        if ip in bundle.read_live_denied_ips():
-            nft_cmd = delete_deny_elements_dual([ip])
-            if nft_cmd:
-                self._nft_apply_best_effort(container, nft_cmd)
-
-        # When the live set has a default timeout (30 m), permanent IPs must use
-        # 'timeout 0s' so they are never evicted by the set's per-element expiry clock.
         tier = bundle.read_dns_tier()
-        element = f"{{ {ip} timeout 0s }}" if tier is not None and tier.live else f"{{ {ip} }}"
-
+        lift_deny = delete_deny_elements_dual([ip]) if ip in bundle.read_live_denied_ips() else ""
         self._runner.nft_via_nsenter(
             container,
-            "add",
-            "element",
-            "inet",
-            "terok_shield",
-            self._set_for_ip(ip),
-            element,
+            stdin=lift_deny + add_elements_dual([ip], permanent=tier is not None and tier.live),
         )
-        # Persist to the runtime overlay (flips any prior deny of this IP).
         bundle.overlay_set("+", ip)
 
     def allow_offline(self, target: str) -> None:
@@ -1392,55 +1383,16 @@ class HookMode:
     def deny_ip(self, container: str, ip: str) -> None:
         """Live-deny an IP for a running container via nsenter.
 
-        Removes from the nft allow set (best-effort), adds to the nft deny set,
-        and records ``-ip`` in ``policy/live`` so the deny sticks across
-        ``shield up`` / restart and flips any prior allow.
+        Lower-priority allow memberships may remain: t20 rejects before they
+        are considered. Kernel errors propagate before the overlay is changed.
         """
         ip = safe_ip(ip)
         sd = self._config.state_dir.resolve()
         bundle = StateBundle(sd)
 
         with bundle.override_change():
-            # Best-effort nft delete (IP may not be in the set)
-            try:
-                self._runner.nft_via_nsenter(
-                    container,
-                    "delete",
-                    "element",
-                    "inet",
-                    "terok_shield",
-                    self._set_for_ip(ip),
-                    f"{{ {ip} }}",
-                )
-            except ExecError as e:
-                stderr = str(e).lower()
-                if not any(
-                    pat in stderr
-                    for pat in ("no such file", "element does not exist", "not in set")
-                ):
-                    logger.warning("nft delete element failed for %s: %s", ip, e)
-
-            # Add to nft deny set (prevents dnsmasq from re-allowing)
-            nft_cmd = add_deny_elements_dual([ip])
-            if nft_cmd:
-                self._nft_apply_best_effort(container, nft_cmd)
-
-            # Persist before any rebuild can snapshot the policy.
+            self._runner.nft_via_nsenter(container, stdin=add_deny_elements_dual([ip]))
             bundle.overlay_set("-", ip)
-
-    def _set_for_ip(self, ip: str) -> str:
-        """Return the tier-40 project-allow nft set for an IP address (by family)."""
-        return f"{TIER_PROJECT_ALLOW}_v4" if is_ipv4(ip) else f"{TIER_PROJECT_ALLOW}_v6"
-
-    def _nft_apply_best_effort(self, container: str, nft_cmd: str) -> None:
-        """Run multi-line nft commands via nsenter, swallowing errors."""
-        for line in nft_cmd.strip().splitlines():
-            parts = line.strip().split()
-            if parts:
-                try:
-                    self._runner.nft_via_nsenter(container, *parts)
-                except ExecError:
-                    pass
 
     # ── State transitions ───────────────────────────────
 

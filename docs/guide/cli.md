@@ -223,9 +223,21 @@ the new ruleset; on `dnsmasq-live` the rewritten config learns them per query.
 A restart through terok re-derives the whole bundle anyway — the same path
 that carries any runtime allow across a restart.
 
+Live allow and deny report success only after every resolved address and the
+required DNS update succeeds. A failure can leave earlier steps applied;
+there is no rollback or automatic retry. Allow lifts only an operator-owned
+runtime deny, never an unrecorded kernel deny or a mandatory security rule.
+If a DNS restart failed, recover the container's DNS first; a missing DNS
+process is an error, not a successful no-op.
+
+Live allow does not split or subtract CIDRs. An overlapping range in either
+set can make the operation fail, including undoing a host deny inside an
+allowed CIDR. Adjust the range policy and rebuild the shield in that case;
+repeating the same command does not resolve a range conflict.
+
 ## deny
 
-Remove a domain or IP from a running container's allow set.
+Deny a domain or IP for a running container.
 
 ```bash
 terok-shield deny <container> <target>
@@ -241,11 +253,13 @@ terok-shield deny my-container example.com
 # Denied example.com (<resolved-ip>) for my-container
 ```
 
-The IP is removed from the nft `t40_project_allow` set (if present; errors are
-logged but do not prevent the deny from being persisted) and added to the
-`t20_security_deny` set. The deny is recorded as a `-` line in the `policy/live`
-overlay, so it persists across `up`/`down` cycles and container restarts and
-flips any prior allow of the same target.
+The IP is added to `t20_security_deny`, which is evaluated before the
+lower-priority allow sets. Existing allow memberships need not be removed;
+this also permits denying one host inside an allowed CIDR. Kernel errors are
+reported before the overlay is changed. The deny is recorded as a `-` line in
+`policy/live`, so it persists across `up`/`down` cycles and container restarts and
+flips any prior allow of the same target. Established connections remain
+open, and a higher-priority override still takes precedence.
 
 ## down
 

@@ -1422,3 +1422,38 @@ def test_rotation_lines_agree_in_number_and_count_past_the_first_names() -> None
     (line,) = RotationRisk(tier=DnsTier.LOOKUP, allow=many).lines()
     assert "pins 5 allowlisted names to the addresses they resolved to" in line
     assert line.endswith(f"{TEST_DOMAIN}, {TEST_DOMAIN2}, {DEV_PYPI_DOMAIN}, and 2 more")
+
+
+def test_overlay_replacement_is_atomic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A concurrent reader sees the old complete overlay until the rename."""
+    bundle = StateBundle(tmp_path)
+    bundle.overlay_set("+", TEST_IP1)
+    replace = os.replace
+
+    def observe_replace(source: str, destination: Path) -> None:
+        assert destination.read_text() == f"+{TEST_IP1}\n"
+        assert Path(source).read_text() == f"+{TEST_IP1}\n-{TEST_IP2}\n"
+        assert stat.S_IMODE(Path(source).stat().st_mode) == 0o600
+        replace(source, destination)
+
+    monkeypatch.setattr("terok_shield.state.os.replace", observe_replace)
+    bundle.overlay_set("-", TEST_IP2)
+    assert bundle.policy_live.read_text() == f"+{TEST_IP1}\n-{TEST_IP2}\n"
+    assert list(bundle.policy_live.parent.glob(".live.*.tmp")) == []
+
+
+def test_overlay_failed_replace_preserves_prior_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An interrupted replacement leaves the old policy intact and no scratch file."""
+    bundle = StateBundle(tmp_path)
+    bundle.overlay_set("+", TEST_IP1)
+
+    def fail_replace(source: str, destination: Path) -> None:
+        raise OSError("rename failed")
+
+    monkeypatch.setattr("terok_shield.state.os.replace", fail_replace)
+    with pytest.raises(OSError, match="rename failed"):
+        bundle.overlay_set("-", TEST_IP1)
+    assert bundle.policy_live.read_text() == f"+{TEST_IP1}\n"
+    assert list(bundle.policy_live.parent.glob(".live.*.tmp")) == []

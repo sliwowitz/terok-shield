@@ -308,7 +308,7 @@ def test_pre_start_records_the_audit_flag_in_the_bundle(
     [
         pytest.param("allow_ip", TEST_IP1, "add", "t40_project_allow_v4", id="allow-ipv4"),
         pytest.param("allow_ip", IPV6_CLOUDFLARE, "add", "t40_project_allow_v6", id="allow-ipv6"),
-        pytest.param("deny_ip", TEST_IP1, "delete", "t40_project_allow_v4", id="deny-ipv4"),
+        pytest.param("deny_ip", TEST_IP1, "add", "t20_security_deny_v4", id="deny-ipv4"),
     ],
 )
 def test_allow_and_deny_use_expected_nft_set(
@@ -323,10 +323,9 @@ def test_allow_and_deny_use_expected_nft_set(
 
     getattr(harness.mode, method)("test-ctr", ip)
 
-    all_calls = harness.runner.nft_via_nsenter.call_args_list
-    assert any(expected_action in c.args and expected_set in c.args for c in all_calls), (
-        f"No single call contained both {expected_action!r} and {expected_set!r}: {all_calls}"
-    )
+    harness.runner.nft_via_nsenter.assert_called_once()
+    batch = harness.runner.nft_via_nsenter.call_args.kwargs["stdin"]
+    assert f"{expected_action} element inet terok_shield {expected_set}" in batch
 
 
 def test_allow_persists_and_deduplicates_overlay(
@@ -354,7 +353,7 @@ def test_allow_ip_uses_timeout_zero_in_dnsmasq_tier(
 
     harness.mode.allow_ip("test-ctr", TEST_IP1)
 
-    element_arg = harness.runner.nft_via_nsenter.call_args.args[-1]
+    element_arg = harness.runner.nft_via_nsenter.call_args.kwargs["stdin"]
     assert "timeout 0s" in element_arg
 
 
@@ -369,35 +368,83 @@ def test_allow_ip_no_timeout_zero_without_dnsmasq_tier(
 
     harness.mode.allow_ip("test-ctr", TEST_IP1)
 
-    element_arg = harness.runner.nft_via_nsenter.call_args.args[-1]
+    element_arg = harness.runner.nft_via_nsenter.call_args.kwargs["stdin"]
     assert "timeout 0s" not in element_arg
 
 
-@pytest.mark.parametrize(
-    ("preallow", "nft_side_effect"),
-    [
-        pytest.param(True, None, id="allowed-ip-flips-to-deny"),
-        pytest.param(False, None, id="fresh-deny-persists"),
-        pytest.param(True, ExecError(["nft"], 1, "not in set"), id="nft-error-still-persists"),
-    ],
-)
+@pytest.mark.parametrize("preallow", [True, False])
 def test_deny_persists_to_overlay(
     make_hook_mode: HookModeHarnessFactory,
     make_config: ConfigFactory,
     preallow: bool,
-    nft_side_effect: ExecError | None,
 ) -> None:
-    """deny_ip() records ``-ip`` in the overlay regardless of source, even on nft error."""
+    """Successful deny records the desired overlay whether previously allowed or absent."""
     harness = make_hook_mode(config=make_config())
     bundle = StateBundle(harness.config.state_dir)
     if preallow:
         bundle.overlay_set("+", TEST_IP1)
-    harness.runner.nft_via_nsenter.side_effect = nft_side_effect
 
     harness.mode.deny_ip("test-ctr", TEST_IP1)
 
     assert TEST_IP1 in bundle.read_denied_ips()
     assert TEST_IP1 not in bundle.read_effective_ips()
+
+
+@pytest.mark.parametrize("method", ["allow_ip", "deny_ip"])
+def test_verdict_kernel_failure_preserves_overlay(
+    make_hook_mode: HookModeHarnessFactory, method: str
+) -> None:
+    """A failed atomic kernel mutation must not overwrite persistent intent."""
+    harness = make_hook_mode()
+    bundle = StateBundle(harness.config.state_dir)
+    bundle.overlay_set("-" if method == "allow_ip" else "+", TEST_IP1)
+    before = bundle.policy_live.read_bytes()
+    harness.runner.nft_via_nsenter.side_effect = ExecError(["nft"], 1, "permission denied")
+
+    with pytest.raises(ExecError, match="permission denied"):
+        getattr(harness.mode, method)("test-ctr", TEST_IP1)
+
+    assert bundle.policy_live.read_bytes() == before
+
+
+@pytest.mark.parametrize("method", ["allow_ip", "deny_ip"])
+def test_overlay_failure_propagates_after_kernel_change(
+    make_hook_mode: HookModeHarnessFactory, method: str
+) -> None:
+    """A completed kernel change cannot turn a failed policy write into success."""
+    harness = make_hook_mode()
+    bundle = StateBundle(harness.config.state_dir)
+    with mock.patch.object(StateBundle, "overlay_set", side_effect=OSError("disk full")):
+        with pytest.raises(OSError, match="disk full"):
+            getattr(harness.mode, method)("test-ctr", TEST_IP1)
+
+    harness.runner.nft_via_nsenter.assert_called_once()
+    assert not bundle.policy_live.exists()
+
+
+def test_deny_host_inside_allowed_cidr_never_mutates_allow_set(
+    make_hook_mode: HookModeHarnessFactory,
+) -> None:
+    """Model a t40 range conflict: denying its host must never touch that set."""
+    harness = make_hook_mode()
+    bundle = StateBundle(harness.config.state_dir)
+    bundle.write_tier("project_allow", f"+{TEST_NET1}\n")
+    denied: set[str] = set()
+
+    def apply_deny(container: str, *, stdin: str) -> str:
+        if "t40_project_allow" in stdin:
+            raise ExecError(["nft"], 1, "conflicting intervals specified")
+        assert stdin == f"add element inet terok_shield t20_security_deny_v4 {{ {TEST_IP1} }}\n"
+        denied.add(TEST_IP1)
+        return ""
+
+    harness.runner.nft_via_nsenter.side_effect = apply_deny
+    harness.mode.deny_ip("test-ctr", TEST_IP1)
+    harness.mode.deny_ip("test-ctr", TEST_IP1)
+
+    assert denied == {TEST_IP1}
+    assert bundle.read_denied_ips() == {TEST_IP1}
+    assert bundle.tier_path("project_allow").read_text() == f"+{TEST_NET1}\n"
 
 
 def test_allow_after_deny_clears_deny(
@@ -416,12 +463,13 @@ def test_allow_after_deny_clears_deny(
     assert TEST_IP2 in denied
 
 
-def _deny_set_deletes(runner: mock.MagicMock) -> list[tuple[str, ...]]:
-    """Every nft call that deletes an element from a t20 deny set."""
+def _deny_set_deletes(runner: mock.MagicMock) -> list[str]:
+    """Every nft batch line that deletes an element from a t20 deny set."""
     return [
-        c.args
-        for c in runner.nft_via_nsenter.call_args_list
-        if "delete" in c.args and any("t20_security_deny" in str(a) for a in c.args)
+        line
+        for call in runner.nft_via_nsenter.call_args_list
+        for line in call.kwargs.get("stdin", "").splitlines()
+        if line.startswith("delete element ") and "t20_security_deny" in line
     ]
 
 
@@ -489,15 +537,23 @@ def test_allow_ip_lifts_an_address_the_overlays_denied_name_resolved_to(
     assert len(_deny_set_deletes(harness.runner)) == 1
 
 
-def test_allow_ip_leaves_the_deny_set_alone_for_an_address_nobody_denied(
-    make_hook_mode: HookModeHarnessFactory,
-) -> None:
-    """Nothing to lift: the allow only adds to t40."""
+def test_allow_ip_preserves_a_kernel_only_deny(make_hook_mode: HookModeHarnessFactory) -> None:
+    """An unrecorded kernel deny is not an operator-owned grant to undo."""
     harness = make_hook_mode()
-    _security_tier(harness.config.state_dir)
+    bundle = _security_tier(harness.config.state_dir)
+    assert TEST_IP3 not in bundle.read_live_denied_ips()
+    denied = {TEST_IP3}
 
+    def apply(container: str, *, stdin: str) -> str:
+        for line in stdin.splitlines():
+            if line.startswith("delete element ") and "t20_security_deny" in line:
+                denied.discard(TEST_IP3)
+        return ""
+
+    harness.runner.nft_via_nsenter.side_effect = apply
     harness.mode.allow_ip("test-ctr", TEST_IP3)
 
+    assert denied == {TEST_IP3}
     assert _deny_set_deletes(harness.runner) == []
 
 
@@ -1538,6 +1594,34 @@ class TestDomainOperations:
 
         assert f"-{TEST_DOMAIN}" in bundle.policy_live.read_text()
         assert TEST_DOMAIN not in read_merged_domains(sd)
+
+    @pytest.mark.parametrize("method", ["allow_domain", "deny_domain"])
+    @pytest.mark.parametrize("failed_restart", [False, True])
+    def test_live_domain_verdict_requires_a_dns_process(
+        self,
+        make_hook_mode: HookModeHarnessFactory,
+        method: str,
+        failed_restart: bool,
+    ) -> None:
+        """A missing PID, including after relaunch fails, never acknowledges a live verdict."""
+        harness = make_hook_mode()
+        bundle = _launched(harness.config.state_dir, DnsTier.DNSMASQ_LIVE)
+        verdict = getattr(harness.mode, method)
+        if failed_restart:
+            bundle.dnsmasq_pid.write_text("12345\n")
+            bundle.dnsmasq_command.write_text("dnsmasq\n")
+            harness.runner.dnsmasq_via_nsenter.side_effect = OSError("relaunch failed")
+            with (
+                mock.patch("terok_shield.dns.dnsmasq.is_our_dnsmasq", return_value=True),
+                mock.patch("terok_shield.dns.dnsmasq.require_host_tool", return_value=DNSMASQ_SBIN),
+                mock.patch("terok_shield.dns.dnsmasq._terminate"),
+                pytest.raises(OSError, match="relaunch failed"),
+            ):
+                verdict("test-ctr", TEST_DOMAIN)
+        with pytest.raises(RuntimeError, match="PID is missing"):
+            verdict("test-ctr", TEST_DOMAIN)
+        assert not bundle.dnsmasq_pid.exists()
+        assert TEST_DOMAIN in bundle.dnsmasq_conf.read_text()
 
     def test_reload_raises_without_upstream_dns(
         self, make_hook_mode: HookModeHarnessFactory

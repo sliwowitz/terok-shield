@@ -1201,13 +1201,13 @@ class StateBundle:
         The target is validated through the parser (a malformed domain/IP
         raises).  Any prior entry for *target* is dropped first, so a later
         ``shield allow`` flips an earlier ``deny`` (and vice-versa) rather
-        than stacking.
+        than stacking. The replacement is atomic for readers, not a serialized
+        read/modify/write transaction between concurrent callers.
         """
         (entry,) = parse_policy(f"{action}{target}")
         kept = [e for e in self.read_tier(self.policy_live) if e.target != entry.target]
         kept.append(entry)
-        self.policy_live.parent.mkdir(parents=True, exist_ok=True)
-        self.policy_live.write_text(render_policy(kept))
+        _replace_text(self.policy_live, render_policy(kept))
 
     def upsert_override(self, target: str, expires: str, *, reason: str) -> None:
         """Record ``+target %expires=… %reason=…`` in the t10 tier, replacing any earlier entry for *target*.

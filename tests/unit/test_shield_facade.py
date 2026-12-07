@@ -278,17 +278,44 @@ def test_allow_and_deny_resolve_targets_and_delegate(
         pytest.param("deny", "deny_ip", TEST_IP1, id="deny"),
     ],
 )
-def test_allow_and_deny_swallow_backend_exceptions(
+def test_allow_and_deny_propagate_backend_exceptions(
     make_shield: ShieldHarnessFactory,
     method: str,
     backend_method: str,
     target: str,
 ) -> None:
-    """allow()/deny() are best-effort when backend IP operations fail."""
+    """A failed kernel change must never be acknowledged as a verdict."""
     harness = make_shield()
     getattr(harness.mode, backend_method).side_effect = ExecError(["nft"], 1, "nft failed")
-    outcome = getattr(harness.shield, method)("test-ctr", target)
-    assert list(outcome.ips if method == "allow" else outcome) == []
+    with pytest.raises(ExecError, match="nft failed"):
+        getattr(harness.shield, method)("test-ctr", target)
+
+
+@pytest.mark.parametrize("method", ["allow", "deny"])
+def test_domain_verdict_does_not_acknowledge_partial_success(
+    make_shield: ShieldHarnessFactory, method: str
+) -> None:
+    """Failure on the second address stays visible and skips the DNS update."""
+    harness = make_shield()
+    harness.dns.resolve_domains.return_value = [TEST_IP1, TEST_IP2]
+    change = getattr(harness.mode, f"{method}_ip")
+    change.side_effect = [None, OSError("write failed")]
+
+    with pytest.raises(OSError, match="write failed"):
+        getattr(harness.shield, method)("test-ctr", TEST_DOMAIN)
+    getattr(harness.mode, f"{method}_domain").assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["allow", "deny"])
+def test_domain_dns_failure_is_not_reported_as_a_successful_verdict(
+    make_shield: ShieldHarnessFactory, method: str
+) -> None:
+    """Successful IP changes do not conceal a failed DNS-policy reload."""
+    harness = make_shield()
+    harness.dns.resolve_domains.return_value = [TEST_IP1]
+    getattr(harness.mode, f"{method}_domain").side_effect = RuntimeError("DNS broken")
+    with pytest.raises(RuntimeError, match="DNS broken"):
+        getattr(harness.shield, method)("test-ctr", TEST_DOMAIN)
 
 
 @pytest.mark.parametrize("method", ["allow", "deny"])
@@ -495,7 +522,8 @@ def test_allow_on_a_running_container_whose_ruleset_cannot_be_read_goes_live(
     assert result == AllowResult(TEST_DOMAIN, (TEST_IP1,))
     case.runner.podman_inspect.assert_called_once_with("test-ctr", "{{.State.Pid}}")
     (added,) = _nft_changes(case.runner)
-    assert added[1:3] == ("add", "element")
+    assert added == ("test-ctr",)
+    assert "add element " in case.runner.nft_via_nsenter.call_args.kwargs["stdin"]
     reload_dnsmasq.assert_called_once()
     assert case.bundle.dnsmasq_conf.read_text() == case.dnsmasq_conf
     assert not case.bundle.ruleset.exists()

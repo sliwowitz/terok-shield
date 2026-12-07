@@ -18,7 +18,6 @@ helpers.  Heavy imports are deferred until ``Shield`` is instantiated.
 """
 
 import importlib as _importlib
-import logging
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import date
@@ -105,8 +104,6 @@ def __getattr__(name: str) -> object:
         return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-
-logger = logging.getLogger(__name__)
 
 __version__: str = "0.0.0"  # placeholder; replaced at build time
 try:
@@ -394,6 +391,9 @@ class Shield:
         read: a running one whose listing failed, or that carries no ruleset,
         takes the live path, where a failure is reported.
 
+        Earlier addresses may already have changed on failure; a partial
+        result is never reported as success.
+
         Raises:
             SecurityTierRefusal: When the security tier refuses the target.
             ShieldNeedsSetup: A ``*.`` target on a tier that resolves names once.
@@ -403,8 +403,6 @@ class Shield:
                 a running container with the addresses already added, when
                 its dnsmasq cannot reload to follow the name.
         """
-        from .run import ExecError
-
         self._refuse_static_wildcard(target)
         is_domain = not _is_ip(target)
         ips = [target] if not is_domain else self.dns.resolve_domains([target])
@@ -419,19 +417,12 @@ class Shield:
             self._mode.allow_offline(target)
             self.audit.log_event(container, "allowed", dest=target, detail="at next start")
             return AllowResult(target=target, live=False)
-        allowed: list[str] = []
         for ip in ips:
-            try:
-                self._mode.allow_ip(container, ip)
-            except (ExecError, OSError) as exc:
-                logger.warning("allow_ip failed for %s on %s: %s", ip, container, exc)
-                continue
-            allowed.append(ip)
+            self._mode.allow_ip(container, ip)
             self.audit.log_event(container, "allowed", dest=ip, detail=f"target={target}")
-        # Update dnsmasq config for domain targets (so future IP rotations are captured)
-        if is_domain and allowed:
+        if is_domain and ips:
             self._mode.allow_domain(container, target)
-        return AllowResult(target=target, ips=tuple(allowed))
+        return AllowResult(target=target, ips=tuple(ips))
 
     def override(
         self, container: str, target: str, expires: date | str, *, reason: str
@@ -526,25 +517,20 @@ class Shield:
         return self._mode.revoke_override(container, target)
 
     def deny(self, container: str, target: str) -> list[str]:
-        """Live-deny a domain or IP for a running container."""
-        from .run import ExecError
+        """Live-deny every resolved address, raising if any required step fails.
 
+        Earlier addresses may already have changed on failure; a partial
+        result is never reported as success.
+        """
         self._refuse_static_wildcard(target)
         is_domain = not _is_ip(target)
         ips = [target] if not is_domain else self.dns.resolve_domains([target])
-        denied: list[str] = []
         for ip in ips:
-            try:
-                self._mode.deny_ip(container, ip)
-            except (ExecError, OSError) as exc:
-                logger.warning("deny_ip failed for %s on %s: %s", ip, container, exc)
-                continue
-            denied.append(ip)
+            self._mode.deny_ip(container, ip)
             self.audit.log_event(container, "denied", dest=ip, detail=f"target={target}")
-        # Remove domain from dnsmasq config (stops future auto-population)
-        if is_domain and denied:
+        if is_domain and ips:
             self._mode.deny_domain(container, target)
-        return denied
+        return ips
 
     def _refuse_static_wildcard(self, target: str) -> None:
         """Refuse a ``*.`` target on a tier that resolves once: it names no address.

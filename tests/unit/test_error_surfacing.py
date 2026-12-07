@@ -23,7 +23,7 @@ from terok_shield.nft.constants import DNSMASQ_BIND_DEFAULT, PASTA_DNS
 from terok_shield.run import ExecError
 from terok_shield.state import StateBundle
 
-from ..testnet import TEST_DOMAIN, TEST_DOMAIN2
+from ..testnet import TEST_DOMAIN, TEST_DOMAIN2, TEST_IP1
 
 # ── cli._load_config_file warnings ─────────────────────
 
@@ -231,11 +231,11 @@ class TestAuditLogEventWarnings:
         assert len(caplog.records) == 0
 
 
-# ── mode_hook.HookMode.deny_ip logging ──────────────────
+# ── mode_hook.HookMode live verdict failures ────────────
 
 
-class TestDenyIpWarnings:
-    """Verify deny_ip() suppresses expected nft errors and warns on unexpected ones."""
+class TestVerdictErrors:
+    """Kernel verdict failures propagate regardless of their stderr wording."""
 
     @pytest.fixture
     def hook_mode(self, tmp_path: Path) -> tuple[mock.MagicMock, object]:
@@ -261,62 +261,21 @@ class TestDenyIpWarnings:
         )
         return runner, mode
 
-    def test_suppresses_not_in_set_without_warning(
-        self,
-        hook_mode: tuple[mock.MagicMock, object],
-        caplog: pytest.LogCaptureFixture,
+    @pytest.mark.parametrize("method", ["allow_ip", "deny_ip"])
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "element is not in set",
+            "element does not exist",
+            "no such file or directory",
+            "permission denied",
+        ],
+    )
+    def test_kernel_errors_always_propagate(
+        self, hook_mode: tuple[mock.MagicMock, object], method: str, message: str
     ) -> None:
-        """'not in set' ExecError is silently suppressed (no warning)."""
+        """The atomic batch needs no guessed missing-element exception handling."""
         runner, mode = hook_mode
-        runner.nft_via_nsenter.side_effect = ExecError(["nft"], 1, "Error: element is not in set")
-
-        with caplog.at_level(logging.WARNING, logger="terok_shield.hooks.mode"):
-            mode.deny_ip("test-ctr", "192.0.2.1")  # type: ignore[union-attr]
-
-        assert len(caplog.records) == 0
-
-    def test_suppresses_element_does_not_exist_without_warning(
-        self,
-        hook_mode: tuple[mock.MagicMock, object],
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """'element does not exist' ExecError is silently suppressed."""
-        runner, mode = hook_mode
-        runner.nft_via_nsenter.side_effect = ExecError(["nft"], 1, "Error: element does not exist")
-
-        with caplog.at_level(logging.WARNING, logger="terok_shield.hooks.mode"):
-            mode.deny_ip("test-ctr", "192.0.2.1")  # type: ignore[union-attr]
-
-        assert len(caplog.records) == 0
-
-    def test_suppresses_no_such_file_without_warning(
-        self,
-        hook_mode: tuple[mock.MagicMock, object],
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """'no such file' ExecError is silently suppressed."""
-        runner, mode = hook_mode
-        runner.nft_via_nsenter.side_effect = ExecError(
-            ["nft"], 1, "Error: no such file or directory"
-        )
-
-        with caplog.at_level(logging.WARNING, logger="terok_shield.hooks.mode"):
-            mode.deny_ip("test-ctr", "192.0.2.1")  # type: ignore[union-attr]
-
-        assert len(caplog.records) == 0
-
-    def test_unexpected_exec_error_logs_warning(
-        self,
-        hook_mode: tuple[mock.MagicMock, object],
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """Unexpected ExecError messages generate a warning."""
-        runner, mode = hook_mode
-        runner.nft_via_nsenter.side_effect = ExecError(["nft"], 1, "Error: permission denied")
-
-        with caplog.at_level(logging.WARNING, logger="terok_shield.hooks.mode"):
-            mode.deny_ip("test-ctr", "192.0.2.1")  # type: ignore[union-attr]
-
-        assert len(caplog.records) == 1
-        assert "nft delete element failed" in caplog.records[0].message
-        assert "192.0.2.1" in caplog.records[0].message
+        runner.nft_via_nsenter.side_effect = ExecError(["nft"], 1, message)
+        with pytest.raises(ExecError, match=message):
+            getattr(mode, method)("test-ctr", TEST_IP1)
