@@ -13,6 +13,7 @@ Bundle layout::
     {state_dir}/
     ├── policy/                        # v15 tiered +/- policy (one file per tier set)
     │   ├── 10-override                #   → t10_override
+    │   ├── interception               #   scope and exact API names
     │   ├── 20-relay-only              #   → t20 (direct access denied)
     │   ├── 20-security-deny           #   → t20_security_deny
     │   ├── 30-provider-allow          #   → t30_provider_allow
@@ -65,7 +66,9 @@ from .nft.constants import (
     CONTAINER_HOST_ALIAS,
     CONTAINER_HOST_ALIASES,
     HARD_DENY_RANGES,
+    HTTPS_PORT,
     PRIVATE_RANGES,
+    RELAY_ADDRESS,
 )
 from .podman_info.network import host_loopback_addresses
 from .policy import (
@@ -1600,6 +1603,58 @@ class StateBundle:
         """
         _replace_text(self.dnsmasq_conf, text)
 
+    @property
+    def interception(self) -> Path:
+        """Task-local interception scope followed by exact API names, one per line."""
+        return self.policy_dir / "interception"
+
+    def write_interception(self, scope: str, hosts: Sequence[str]) -> None:
+        """Publish the routes as one file. Wildcards are never API authorities."""
+        if scope not in ("off", "providers"):
+            raise ValueError(f"Unknown interception mode: {scope!r}")
+        if scope == "off":
+            self.interception.unlink(missing_ok=True)
+            return
+        for host in hosts:
+            validate_target(host)
+            if is_ip(host) or "*" in host or host.lower() in STABLE_LOCAL_NAMES:
+                raise ValueError(f"Expected an exact relay hostname: {host!r}")
+        _replace_text(self.interception, "\n".join([scope, *map(str.lower, hosts), ""]))
+
+    def interception_scope(self) -> str:
+        """Rebuilds must use the task's own scope, not the current caller's defaults."""
+        return (
+            self.interception.read_text().splitlines()[0] if self.interception.is_file() else "off"
+        )
+
+    def relay_routes(self) -> dict[str, bool]:
+        """Reachable relay hosts mapped to whether they need a synthetic answer.
+
+        A direct-access deny is not permission to proxy. Only an explicit
+        route can reach the relay. The other t20 tier and live denies
+        still veto the route, even if they name an ancestor.
+        """
+        if not self.interception.is_file():
+            return {}
+        policy = self.read_effective()
+        synthetic = {e.target for e in policy.relay_only}
+        refusals = [e for e in (*policy.security_deny, *policy.live) if e.action == "-"]
+        answers = read_name_resolution(self.deny_resolved) or {}
+        names = domain_targets(refusals)
+        denied = SecurityTier(
+            names=tuple(names),
+            addresses=(
+                *ip_targets(refusals),
+                *self.read_live_denied_ips(),
+                *(ip for name in names for ip in answers.get(name, ())),
+            ),
+        )
+        return {
+            name: name in synthetic
+            for name in self.interception.read_text().splitlines()[1:]
+            if not denied.refusal(name, answers.get(name, ()))
+        }
+
     def read_effective(self) -> EffectivePolicy:
         """Read and compose every tier into an [`EffectivePolicy`][terok_shield.state.EffectivePolicy]."""
         return EffectivePolicy(
@@ -2065,13 +2120,23 @@ class StateBundle:
         self.policy_dir.chmod(STATE_DIR_MODE)
 
 
+def is_relay_host(state_dir: Path, host: str) -> bool:
+    """Whether an exact API authority may use the relay, subject to credential checks.
+
+    A shared authority still needs an independent ordinary grant for traffic
+    the relay forwards without credentials. Never infer a provider from its IP.
+    """
+    return host.lower().removesuffix(".") in StateBundle(state_dir).relay_routes()
+
+
 def allows_http(state_dir: Path, host: str, address: str, port: int) -> bool:
     """Recheck a web authority against the task's current policy, without DNS.
 
     *address* and *port* must be the original destination of an admitted
     connection, not a client's claim. The caller must connect to that same
-    address. This extra check never grants a new connection through the
-    firewall. A timed packet bypass is not a hostname grant.
+    address. The synthetic address names only the trusted credential relay,
+    never an upstream socket. This extra check never grants a new connection
+    through the firewall. A timed packet bypass is not a hostname grant.
     """
     host = host.lower().removesuffix(".")
     try:
@@ -2079,9 +2144,11 @@ def allows_http(state_dir: Path, host: str, address: str, port: int) -> bool:
         ip = ipaddress.ip_address(address)
     except ValueError:
         return False
+    bundle = StateBundle(state_dir)
+    if address == RELAY_ADDRESS:
+        return port == HTTPS_PORT and bundle.relay_routes().get(host, False)
     if "*" in host or "/" in host or "%" in address or not ip.is_global or ip.is_multicast:
         return False
-    bundle = StateBundle(state_dir)
     if _never_overridden(address, bundle.host_loopback()):
         return False
     return bundle.read_effective().admits_http(

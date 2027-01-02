@@ -48,6 +48,7 @@ from .state import (
     StateBundle,
     allows_http,
     check_private_range,
+    is_relay_host,
     recorded_container_id,
     recorded_dns_tier,
     recorded_rotation_risk,
@@ -323,6 +324,8 @@ class Shield:
         *,
         security_deny: Sequence[str] = (),
         relay_only: Sequence[str] = (),
+        interception: str = "off",
+        relay_hosts: Sequence[str] = (),
         provider_allow: Sequence[str] = (),
         project_allow: Sequence[str] = (),
         override: Sequence[str] = (),
@@ -337,6 +340,11 @@ class Shield:
         *project_allow* → t40 (the operator's own allows: git remote + custom,
         merged with the composed profiles), *override* → t10 (break-glass
         allow above the deny; a CIDR is accepted but logged as a warning).
+
+        Transparent routing is opt-in. With *interception* set to
+        "providers", only the API endpoints in *relay_hosts* and their
+        shared addresses go to the listener. It must recheck the authority
+        at the application layer, including on every reused connection.
 
         Only t40 is pinned: an entry there that names a private address,
         resolves to one, or carries a port is held to the exact addresses the
@@ -355,6 +363,8 @@ class Shield:
             profiles,
             security_deny=security_deny,
             relay_only=relay_only,
+            interception=interception,
+            relay_hosts=relay_hosts,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -369,6 +379,8 @@ class Shield:
         *,
         security_deny: Sequence[str] = (),
         relay_only: Sequence[str] = (),
+        interception: str = "off",
+        relay_hosts: Sequence[str] = (),
         provider_allow: Sequence[str] = (),
         project_allow: Sequence[str] = (),
         override: Sequence[str] = (),
@@ -389,6 +401,8 @@ class Shield:
             profiles,
             security_deny=security_deny,
             relay_only=relay_only,
+            interception=interception,
+            relay_hosts=relay_hosts,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -402,6 +416,8 @@ class Shield:
         *,
         security_deny: Sequence[str] = (),
         relay_only: Sequence[str] = (),
+        interception: str = "off",
+        relay_hosts: Sequence[str] = (),
         provider_allow: Sequence[str] = (),
         project_allow: Sequence[str] = (),
         override: Sequence[str] = (),
@@ -447,6 +463,8 @@ class Shield:
                 profiles,
                 security_deny=security_deny,
                 relay_only=relay_only,
+                interception=interception,
+                relay_hosts=relay_hosts,
                 provider_allow=provider_allow,
                 project_allow=project_allow,
                 override=override,
@@ -969,6 +987,7 @@ __all__ = [
     "ShieldState",
     "allows_http",
     "ensure_user_hooks_dir_configured",
+    "is_relay_host",
     "recorded_container_id",
     "recorded_dns_tier",
     "recorded_rotation_risk",

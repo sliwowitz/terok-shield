@@ -17,7 +17,7 @@ TIER_SECURITY_DENY = "t20_security_deny"  # tier 20 — vault hosts + operator d
 TIER_PROVIDER_ALLOW = "t30_provider_allow"  # tier 30 — provider egress + curated lists
 TIER_PROJECT_ALLOW = "t40_project_allow"  # dnsmasq's answers on the live tier, policy elsewhere
 TIER_PROJECT_SEED = "t40_project_seed"  # policy on the live tier, separate from expiring answers
-SET_INTERCEPT = "relay_targets"  # DNS answers to intercept, never a grant
+SET_INTERCEPT = "relay_targets"  # shared DNS answers: intercepted TLS only
 SET_BYPASS_WINDOW = "bypass_window"  # timed allow-all (kernel-timeout elements)
 # The pinned allow: what the project's own allow list (t40) opens by exact
 # address.  Accepted below the deny set and above PRIVATE_RANGES, so it is how

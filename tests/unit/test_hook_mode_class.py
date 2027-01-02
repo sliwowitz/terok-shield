@@ -25,6 +25,7 @@ from urllib.parse import unquote
 import pytest
 from terok_util import SetupCheck, SetupRequiredError, SetupStatus
 
+from terok_shield import RELAY_ADDRESS, allows_http, is_relay_host
 from terok_shield.config import (
     ANNOTATION_AUDIT_ENABLED_KEY,
     ANNOTATION_STATE_DIR_KEY,
@@ -48,9 +49,11 @@ from terok_shield.nft.constants import (
     CONTAINER_HOST_ALIAS,
     DNSMASQ_BIND_DEFAULT,
     DNSMASQ_BIND_KRUN,
+    HTTPS_PORT,
     NFT_TABLE,
     PASTA_DNS,
     PASTA_HOST_LOOPBACK_MAP,
+    SET_INTERCEPT,
     TIER_PROJECT_ALLOW,
     TIER_PROJECT_SEED,
     TIER_SECURITY_DENY,
@@ -7907,3 +7910,58 @@ def test_relay_names_are_not_security_denies_but_block_direct_access(
     assert bundle.read_security_tier().refusal(VAULT_SUBDOMAIN)
     harness.mode.refresh("test", [])
     assert not bundle.read_effective().relay_only
+
+
+def test_interception_redirects_api_hosts_only_and_follows_live_denials(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    harness.mode.refresh(
+        "test",
+        [],
+        interception="providers",
+        relay_only=[VAULT_HOST, VAULT_SUBDOMAIN],
+        relay_hosts=[VAULT_HOST, TEST_DOMAIN, TEST_DOMAIN2],
+        project_allow=[TEST_DOMAIN2],
+    )
+    sd = bundle.state_dir
+    conf = bundle.dnsmasq_conf.read_text()
+    assert f"host-record={VAULT_HOST},{RELAY_ADDRESS}" in conf
+    assert f"local=/{VAULT_HOST}/" in conf
+    assert f"host-record={VAULT_SUBDOMAIN}," not in conf
+    assert not is_relay_host(sd, VAULT_SUBDOMAIN)
+    assert is_relay_host(sd, VAULT_HOST.upper())
+    assert allows_http(sd, VAULT_HOST, RELAY_ADDRESS, HTTPS_PORT)
+    assert not allows_http(sd, VAULT_HOST, RELAY_ADDRESS, PINNED_PORT)
+    assert is_relay_host(sd, TEST_DOMAIN)
+    assert not allows_http(sd, TEST_DOMAIN, RELAY_ADDRESS, HTTPS_PORT)
+    lines = conf.splitlines()
+    for name in (TEST_DOMAIN, TEST_DOMAIN2):
+        (line,) = [line for line in lines if line.startswith(f"nftset=/{name}/")]
+        assert SET_INTERCEPT in line
+        assert (TIER_PROJECT_ALLOW in line) == (name == TEST_DOMAIN2)
+    assert "redirect" in harness.mode._container_ruleset("test").build_down()
+    bundle.overlay_set("-", VAULT_HOST)
+    bundle.overlay_set("-", TEST_DOMAIN)
+    assert not is_relay_host(sd, VAULT_HOST)
+    assert not is_relay_host(sd, TEST_DOMAIN)
+    assert not allows_http(sd, VAULT_HOST, RELAY_ADDRESS, HTTPS_PORT)
+    dnsmasq.rewrite_config(sd, PASTA_DNS, [], deny_domains=[VAULT_HOST])
+    assert "host-record=" not in bundle.dnsmasq_conf.read_text()
+    assert is_relay_host(sd, TEST_DOMAIN2)
+    bundle.overlay_set("+", VAULT_HOST)
+    bundle.deny_resolved.write_text(f"{VAULT_HOST} {TEST_IP1}\n")
+    bundle.overlay_set("-", TEST_IP1)
+    assert not is_relay_host(sd, VAULT_HOST)
+
+
+def test_interception_refuses_degraded_dns_and_wildcard_routes(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.LOOKUP)
+    with pytest.raises(ValueError, match="live dnsmasq"):
+        harness.mode.refresh("test", [], interception="providers")
+    with pytest.raises(ValueError, match="exact relay"):
+        bundle.write_interception("providers", [f"*.{TEST_DOMAIN}"])
+    with pytest.raises(ValueError, match="interception mode"):
+        bundle.write_interception("unknown", [])

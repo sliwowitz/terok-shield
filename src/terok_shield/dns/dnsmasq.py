@@ -25,12 +25,18 @@ import os
 import re
 import signal
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from terok_util import require_host_tool
 
-from ..nft.constants import DNSMASQ_BIND_DEFAULT, NFT_TABLE_NAME, TIER_PROJECT_ALLOW
+from ..nft.constants import (
+    DNSMASQ_BIND_DEFAULT,
+    NFT_TABLE_NAME,
+    RELAY_ADDRESS,
+    SET_INTERCEPT,
+    TIER_PROJECT_ALLOW,
+)
 from ..resources._oci_state import is_our_dnsmasq
 from ..run import CommandRunner, ShieldNeedsSetup
 from ..state import StateBundle
@@ -244,6 +250,7 @@ def _render_config(
         deny_domains=deny_domains,
         resolve_only_domains=resolve_only_domains,
         populate=tier is not None and tier.live,
+        relay_routes=bundle.relay_routes(),
     )
 
 
@@ -330,6 +337,7 @@ def generate_config(
     deny_domains: Sequence[str] = (),
     resolve_only_domains: Sequence[str] = (),
     populate: bool = True,
+    relay_routes: Mapping[str, bool] | None = None,
 ) -> str:
     """Generate a complete dnsmasq configuration.
 
@@ -359,6 +367,7 @@ def generate_config(
             joining the ``--nftset`` population: their addresses are
             statically seeded into the t10 set and the pinned sets, the DNS
             plane only has to keep the names resolvable.
+        relay_routes: API hosts mapped to whether they need a synthetic answer.
         populate: Emit the ``nftset=`` lines.  False for a dnsmasq built
             without nftset support, which then serves the query log and the
             sinkholes while the allow sets are seeded statically.
@@ -381,12 +390,30 @@ def generate_config(
     ]
     if log_path is not None:
         lines += ["log-queries", f"log-facility={log_path}"]
+    routes = relay_routes or {}
     for domain in domains if populate else ():
+        if _strip_wildcard(domain) in routes:
+            continue
         try:
             lines.append(nftset_entry(domain))
         except ValueError:
             logger.warning("generate_config: skipping invalid domain entry")
             continue
+    for host, synthetic in routes.items():
+        name = _validate_domain(host)
+        if synthetic:
+            # host-record answers one exact name. Its local= sinkhole
+            # remains in force for subdomains and prevents AAAA leakage.
+            lines.append(f"host-record={name},{RELAY_ADDRESS}")
+        else:
+            # One directive per matching suffix. A more-specific relay
+            # must not suppress a broader existing whole-domain grant.
+            regular = any(
+                name == _strip_wildcard(d) or name.endswith(f".{_strip_wildcard(d)}")
+                for d in domains
+            )
+            sets = (SET_INTERCEPT, TIER_PROJECT_ALLOW) if regular else (SET_INTERCEPT,)
+            lines.append(_nftset_line(name, sets))
     lines += deny_config_lines([*domains, *resolve_only_domains], deny_domains, upstream_dns)
     return "\n".join(lines) + "\n"
 
@@ -462,12 +489,15 @@ def nftset_entry(domain: str) -> str:
 
         nftset=/github.com/4#inet#terok_shield#t40_project_allow_v4,6#inet#terok_shield#t40_project_allow_v6
     """
-    domain = _strip_wildcard(_validate_domain(domain))
-    return (
-        f"nftset=/{domain}"
-        f"/4#inet#{NFT_TABLE_NAME}#{TIER_PROJECT_ALLOW}_v4"
-        f",6#inet#{NFT_TABLE_NAME}#{TIER_PROJECT_ALLOW}_v6"
+    return _nftset_line(_strip_wildcard(_validate_domain(domain)), (TIER_PROJECT_ALLOW,))
+
+
+def _nftset_line(domain: str, sets: Sequence[str]) -> str:
+    """Populate only the named IPv4 and IPv6 sets from this domain's answers."""
+    destinations = (
+        f"{family}#inet#{NFT_TABLE_NAME}#{name}_v{family}" for name in sets for family in (4, 6)
     )
+    return f"nftset=/{domain}/" + ",".join(destinations)
 
 
 # ── Capability probing ─────────────────────────────────

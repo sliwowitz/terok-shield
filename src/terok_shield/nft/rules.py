@@ -124,6 +124,7 @@ _INPUT_CHAIN = """\
 # Direct connections to the transparent listener have no trustworthy
 # original destination. Only the later NAT hook may send traffic there.
 _LISTENER_GUARD = f'oifname "lo" tcp dport {INTERCEPT_PORT} drop'
+_SHARED_TARGETS = (f"ip daddr @{SET_INTERCEPT}_v4", f"ip6 daddr @{SET_INTERCEPT}_v6")
 
 
 # ── RulesetBuilder ──────────────────────────────────────
@@ -206,6 +207,7 @@ class RulesetBuilder:
             self._relay_admission(),
             self._pinned_accept(),  # the project's exact addresses, above RFC1918
             self._range_reject(PRIVATE_RANGES, PRIVATE_LOG_PREFIX),  # t20 RFC1918
+            self._shared_admission(),
             self._match(TIER_PROVIDER_ALLOW, "accept", ALLOWED_LOG_PREFIX),  # t30 provider
             self._project_accept(),  # t40 project
             self._match(SET_BYPASS_WINDOW, "accept", BYPASS_LOG_PREFIX),  # timed window
@@ -272,6 +274,7 @@ class RulesetBuilder:
             )
         sections.extend(
             (
+                self._shared_admission(),
                 self._match(TIER_PROVIDER_ALLOW, "accept", ALLOWED_LOG_PREFIX),
                 self._project_accept(),
                 *(() if disengaged else (self._foreign_dns_reject(),)),
@@ -475,6 +478,14 @@ class RulesetBuilder:
             f"        ip daddr {RELAY_ADDRESS} {_REJECT}"
         )
 
+    def _shared_admission(self) -> str:
+        """Permit only intercepted TLS on a shared address, below both deny floors."""
+        if self._interception == "off":
+            return ""
+        return "\n".join(
+            f"        {selector} tcp dport {HTTPS_PORT} accept" for selector in _SHARED_TARGETS
+        )
+
     def _intercept_chain(self) -> str:
         """Redirect only after filtering the original destination.
 
@@ -498,11 +509,7 @@ class RulesetBuilder:
     @staticmethod
     def _intercept_targets() -> tuple[str, ...]:
         """Which addresses take the relay, never which addresses are allowed."""
-        return (
-            f"ip daddr {RELAY_ADDRESS}",
-            f"ip daddr @{SET_INTERCEPT}_v4",
-            f"ip6 daddr @{SET_INTERCEPT}_v6",
-        )
+        return (f"ip daddr {RELAY_ADDRESS}", *_SHARED_TARGETS)
 
     def _table(self, set_decls: str, output_body: str, *, policy: str) -> str:
         """Wrap set declarations and an output-chain body into the managed table."""
@@ -1077,7 +1084,7 @@ def has_project_seeds(nft_output: str) -> bool:
     return all(f"set {TIER_PROJECT_SEED}_{fam} {{" in nft_output for fam in ("v4", "v6"))
 
 
-def learned_addresses(nft_output: str) -> list[str]:
+def learned_addresses(nft_output: str, base: str = TIER_PROJECT_ALLOW) -> list[str]:
     """The addresses dnsmasq learned, from an nft table listing.
 
     A table without separate seeds holds policy addresses in the same
@@ -1089,7 +1096,7 @@ def learned_addresses(nft_output: str) -> list[str]:
         return []
     addresses = []
     for fam, validate in (("v4", _safe_ipv4), ("v6", _safe_ipv6)):
-        block = _ELEMENTS_BLOCK_RE.search(_set_block(nft_output, f"{TIER_PROJECT_ALLOW}_{fam}"))
+        block = _ELEMENTS_BLOCK_RE.search(_set_block(nft_output, f"{base}_{fam}"))
         if block is None:
             continue
         for atom in block.group(1).split(","):

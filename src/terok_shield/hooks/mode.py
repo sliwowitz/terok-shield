@@ -66,6 +66,7 @@ from ..nft.constants import (
     PASTA_DNS,
     PASTA_HOST_LOOPBACK_MAP,
     SET_BYPASS_WINDOW,
+    SET_INTERCEPT,
     SLIRP4NETNS_DNS,
     SLIRP4NETNS_GATEWAY_V6,
     TIER_OVERRIDE,
@@ -263,6 +264,8 @@ class HookMode:
         *,
         security_deny: Sequence[str] = (),
         relay_only: Sequence[str] = (),
+        interception: str = "off",
+        relay_hosts: Sequence[str] = (),
         provider_allow: Sequence[str] = (),
         project_allow: Sequence[str] = (),
         override: Sequence[str] = (),
@@ -278,6 +281,8 @@ class HookMode:
                 projection, carried by sandbox) generates for the t20
                 security-deny tier.
             relay_only: Names denied direct egress, reached only via a relay.
+            interception: Which admitted connections take the transparent listener.
+            relay_hosts: Exact API names, including those on shared domains.
             provider_allow: Hosts/IPs generated for the t30 provider-allow
                 tier — agent/provider egress endpoints.
             project_allow: Hosts/IPs authored by the orchestrator for the t40
@@ -331,6 +336,8 @@ class HookMode:
             _dnsmasq_bind(self._config.runtime),
             security_deny=security_deny,
             relay_only=relay_only,
+            interception=interception,
+            relay_hosts=relay_hosts,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -385,6 +392,8 @@ class HookMode:
         *,
         security_deny: Sequence[str] = (),
         relay_only: Sequence[str] = (),
+        interception: str = "off",
+        relay_hosts: Sequence[str] = (),
         provider_allow: Sequence[str] = (),
         project_allow: Sequence[str] = (),
         override: Sequence[str] = (),
@@ -437,6 +446,8 @@ class HookMode:
             dnsmasq.listen_address(sd) or _dnsmasq_bind(self._config.runtime),
             security_deny=security_deny,
             relay_only=relay_only,
+            interception=interception,
+            relay_hosts=relay_hosts,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -451,6 +462,8 @@ class HookMode:
         *,
         security_deny: Sequence[str] = (),
         relay_only: Sequence[str] = (),
+        interception: str = "off",
+        relay_hosts: Sequence[str] = (),
         provider_allow: Sequence[str] = (),
         project_allow: Sequence[str] = (),
         override: Sequence[str] = (),
@@ -517,6 +530,8 @@ class HookMode:
             profiles,
             security_deny=security_deny,
             relay_only=relay_only,
+            interception=interception,
+            relay_hosts=relay_hosts,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -659,6 +674,8 @@ class HookMode:
         *,
         security_deny: Sequence[str],
         relay_only: Sequence[str],
+        interception: str,
+        relay_hosts: Sequence[str],
         provider_allow: Sequence[str],
         project_allow: Sequence[str],
         override: Sequence[str],
@@ -684,8 +701,13 @@ class HookMode:
         _refuse_unenforced_ports(
             project=entries, others=(*security_deny, *relay_only, *provider_allow, *override)
         )
+        if interception != "off" and (not tier.live or bind != DNSMASQ_BIND_DEFAULT):
+            raise ValueError(
+                "Transparent interception requires live dnsmasq and a shared task netns"
+            )
         bundle = StateBundle(sd)
         with bundle.change():
+            bundle.write_interception(interception, relay_hosts)
             self._write_generated_tiers(
                 container, sd, security_deny, relay_only, provider_allow, override
             )
@@ -1018,14 +1040,15 @@ class HookMode:
     ) -> None:
         """Pre-generate the complete nft ruleset into the state bundle."""
         set_timeout = NFT_SET_TIMEOUT_DNSMASQ if tier.live else ""
+        bundle = StateBundle(sd)
         ruleset_builder = RulesetBuilder(
             dns=upstream_dns,
-            loopback_ports=StateBundle(sd).read_effective_loopback_ports(),
+            loopback_ports=bundle.read_effective_loopback_ports(),
             gateway_v4=gw_v4,
             gateway_v6=gw_v6,
             set_timeout=set_timeout,
+            interception=bundle.interception_scope(),
         )
-        bundle = StateBundle(sd)
         ips = bundle.read_effective_ips()
         seeds = bundle.read_override_seeds()
         permanent = [seed.address for seed in seeds if seed.deadline is None]
@@ -1081,6 +1104,7 @@ class HookMode:
                 deny_domains=dnsmasq.read_denied_domains(sd),
                 resolve_only_domains=dnsmasq.read_resolve_only_domains(sd),
                 populate=tier.live,
+                relay_routes=bundle.relay_routes(),
             )
             bundle.write_dnsmasq_conf(conf)
             _write_in_place(bundle.resolv_conf, f"nameserver {bind}\noptions ndots:0\n")
@@ -2285,6 +2309,10 @@ class HookMode:
             table = f"delete table {NFT_TABLE}\n{table}"
         if reloading:
             table = _KEEP_QUARANTINE + table
+        elif live and f"set {SET_INTERCEPT}_v4" in table:
+            # Restore interception before any learned addresses regain
+            # direct access, in the same transaction as the table.
+            table += add_elements_dual(SET_INTERCEPT, learned_addresses(current, SET_INTERCEPT))
         self._runner.nft_via_nsenter(container, stdin=table)
         if reloading or not live:
             return []
@@ -2336,6 +2364,7 @@ class HookMode:
             gateway_v4=gw_v4,
             gateway_v6=gw_v6,
             set_timeout=set_timeout,
+            interception=bundle.interception_scope(),
         )
 
     def _read_upstream_dns(self) -> str | None:
