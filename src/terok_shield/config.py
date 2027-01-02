@@ -306,13 +306,14 @@ class ShieldModeBackend(Protocol):
         profiles: list[str],
         *,
         security_deny: Sequence[str] = (),
+        relay_only: Sequence[str] = (),
         provider_allow: Sequence[str] = (),
         project_allow: Sequence[str] = (),
         override: Sequence[str] = (),
     ) -> list[str]:
         """Prepare for container start; return extra podman args.
 
-        *security_deny* / *provider_allow* / *project_allow* / *override* are the
+        *security_deny* + *relay_only* / *provider_allow* / *project_allow* / *override* are the
         caller-generated t20 / t30 / t40 / t10 tiers
         (see [`Shield.pre_start`][terok_shield.Shield.pre_start]).
         """
@@ -324,6 +325,7 @@ class ShieldModeBackend(Protocol):
         profiles: list[str],
         *,
         security_deny: Sequence[str] = (),
+        relay_only: Sequence[str] = (),
         provider_allow: Sequence[str] = (),
         project_allow: Sequence[str] = (),
         override: Sequence[str] = (),
@@ -342,6 +344,7 @@ class ShieldModeBackend(Protocol):
         profiles: list[str],
         *,
         security_deny: Sequence[str] = (),
+        relay_only: Sequence[str] = (),
         provider_allow: Sequence[str] = (),
         project_allow: Sequence[str] = (),
         override: Sequence[str] = (),

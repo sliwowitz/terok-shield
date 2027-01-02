@@ -13,6 +13,7 @@ Bundle layout::
     {state_dir}/
     ├── policy/                        # v15 tiered +/- policy (one file per tier set)
     │   ├── 10-override                #   → t10_override
+    │   ├── 20-relay-only              #   → t20 (direct access denied)
     │   ├── 20-security-deny           #   → t20_security_deny
     │   ├── 30-provider-allow          #   → t30_provider_allow
     │   ├── 40-project-allow           #   → t40_project_allow
@@ -56,7 +57,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .config import DnsTier, ShieldState
@@ -501,7 +502,8 @@ the derived ``resolved.ips`` cache.)  Earlier shapes are recoverable via
 POLICY_DIR = "policy"
 TIER_FILES: dict[str, str] = {
     "override": "10-override",  # t10 — authored break-glass
-    "security_deny": "20-security-deny",  # t20 — vault hosts + operator deny
+    "security_deny": "20-security-deny",  # t20 — unconditional denies
+    "relay_only": "20-relay-only",  # t20 — names reached via a trusted relay
     "provider_allow": "30-provider-allow",  # t30 — provider egress + curated lists
     "project_allow": "40-project-allow",  # t40 — the operator's own: git remote + custom
 }
@@ -522,12 +524,14 @@ class EffectivePolicy:
     provider_allow: list[PolicyEntry]
     project_allow: list[PolicyEntry]
     live: list[PolicyEntry]
+    relay_only: list[PolicyEntry] = field(default_factory=list)
 
     def all_entries(self) -> list[PolicyEntry]:
         """Every entry across tiers, top-to-bottom in authority order."""
         return [
             *self.override,
             *self.security_deny,
+            *self.relay_only,
             *self.provider_allow,
             *self.project_allow,
             *self.live,
@@ -556,7 +560,7 @@ class EffectivePolicy:
 
     def _denies(self) -> list[PolicyEntry]:
         """Every refusing (``-``) entry: security-deny + live's ``-``."""
-        return [e for e in (*self.security_deny, *self.live) if e.action == "-"]
+        return [e for e in (*self.security_deny, *self.relay_only, *self.live) if e.action == "-"]
 
     def allow_domains(self) -> list[str]:
         """Domains to admit — fed to dnsmasq's nftset auto-population."""
@@ -590,7 +594,11 @@ class EffectivePolicy:
         operator denied, and one shared cache could not.
         """
         return _dedup(
-            [e.target for e in self.security_deny if e.action == "-" and e.target != LOCALHOST]
+            [
+                e.target
+                for e in (*self.security_deny, *self.relay_only)
+                if e.action == "-" and e.target != LOCALHOST
+            ]
         )
 
     def live_deny_targets(self) -> list[str]:
@@ -1597,6 +1605,7 @@ class StateBundle:
         return EffectivePolicy(
             override=self.read_tier(self.tier_path("override")),
             security_deny=self.read_tier(self.tier_path("security_deny")),
+            relay_only=self.read_tier(self.tier_path("relay_only")),
             provider_allow=self.read_tier(self.tier_path("provider_allow")),
             project_allow=self.read_tier(self.tier_path("project_allow")),
             live=self.read_tier(self.policy_live),
@@ -1888,7 +1897,12 @@ class StateBundle:
         launch-time cache.  The runtime overlay stays out: its denies are the
         operator's to lift.
         """
-        denies = [e for e in self.read_tier(self.tier_path("security_deny")) if e.action == "-"]
+        denies = [
+            entry
+            for tier in ("security_deny", "relay_only")
+            for entry in self.read_tier(self.tier_path(tier))
+            if entry.action == "-"
+        ]
         addresses = [
             *ip_targets(denies),
             *_read_resolved_addresses(self.deny_resolved),

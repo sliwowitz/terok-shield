@@ -262,6 +262,7 @@ class HookMode:
         profiles: list[str],
         *,
         security_deny: Sequence[str] = (),
+        relay_only: Sequence[str] = (),
         provider_allow: Sequence[str] = (),
         project_allow: Sequence[str] = (),
         override: Sequence[str] = (),
@@ -275,7 +276,8 @@ class HookMode:
         Args:
             security_deny: Hosts/IPs an upstream layer (executor's roster
                 projection, carried by sandbox) generates for the t20
-                security-deny tier — vault hosts denied direct egress.
+                security-deny tier.
+            relay_only: Names denied direct egress, reached only via a relay.
             provider_allow: Hosts/IPs generated for the t30 provider-allow
                 tier — agent/provider egress endpoints.
             project_allow: Hosts/IPs authored by the orchestrator for the t40
@@ -328,6 +330,7 @@ class HookMode:
             (gw_v4, gw_v6),
             _dnsmasq_bind(self._config.runtime),
             security_deny=security_deny,
+            relay_only=relay_only,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -381,6 +384,7 @@ class HookMode:
         profiles: list[str],
         *,
         security_deny: Sequence[str] = (),
+        relay_only: Sequence[str] = (),
         provider_allow: Sequence[str] = (),
         project_allow: Sequence[str] = (),
         override: Sequence[str] = (),
@@ -432,6 +436,7 @@ class HookMode:
             self._gateways,
             dnsmasq.listen_address(sd) or _dnsmasq_bind(self._config.runtime),
             security_deny=security_deny,
+            relay_only=relay_only,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -445,6 +450,7 @@ class HookMode:
         profiles: list[str],
         *,
         security_deny: Sequence[str] = (),
+        relay_only: Sequence[str] = (),
         provider_allow: Sequence[str] = (),
         project_allow: Sequence[str] = (),
         override: Sequence[str] = (),
@@ -510,6 +516,7 @@ class HookMode:
             container,
             profiles,
             security_deny=security_deny,
+            relay_only=relay_only,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -651,6 +658,7 @@ class HookMode:
         bind: str,
         *,
         security_deny: Sequence[str],
+        relay_only: Sequence[str],
         provider_allow: Sequence[str],
         project_allow: Sequence[str],
         override: Sequence[str],
@@ -674,11 +682,13 @@ class HookMode:
         """
         entries = self._profiles.compose_profiles(profiles) + list(project_allow)
         _refuse_unenforced_ports(
-            project=entries, others=(*security_deny, *provider_allow, *override)
+            project=entries, others=(*security_deny, *relay_only, *provider_allow, *override)
         )
         bundle = StateBundle(sd)
         with bundle.change():
-            self._write_generated_tiers(container, sd, security_deny, provider_allow, override)
+            self._write_generated_tiers(
+                container, sd, security_deny, relay_only, provider_allow, override
+            )
             self._write_project_allow(sd, entries)
         self._resolve_policy(sd, tier, force=force)
         with bundle.change():
@@ -761,6 +771,7 @@ class HookMode:
         container: str,
         sd: Path,
         security_deny: Sequence[str],
+        relay_only: Sequence[str],
         provider_allow: Sequence[str],
         override: Sequence[str],
     ) -> None:
@@ -776,6 +787,7 @@ class HookMode:
         """
         bundle = StateBundle(sd)
         bundle.write_tier("security_deny", "".join(f"-{h}\n" for h in security_deny))
+        bundle.write_tier("relay_only", "".join(f"-{h}\n" for h in relay_only))
         bundle.write_tier("provider_allow", "".join(f"+{h}\n" for h in provider_allow))
         current = self._current_overrides(container, override)
         self._log_override_ranges(container, current)

@@ -321,15 +321,17 @@ class Shield:
         profiles: list[str] | None = None,
         *,
         security_deny: Sequence[str] = (),
+        relay_only: Sequence[str] = (),
         provider_allow: Sequence[str] = (),
         project_allow: Sequence[str] = (),
         override: Sequence[str] = (),
     ) -> list[str]:
         """Prepare shield for container start.  Returns extra podman args.
 
-        The four tier arguments are the orchestrator-generated policy tiers,
+        The tier arguments are the orchestrator-generated policy tiers,
         which shield writes into the bundle so callers pass data and never touch
-        the layout: *security_deny* → t20 (vault hosts denied direct),
+        the layout: *security_deny* and *relay_only* → t20 (both denied direct;
+        relay-only names can be reached through a separate trusted service),
         *provider_allow* → t30 (provider egress and curated lists),
         *project_allow* → t40 (the operator's own allows: git remote + custom,
         merged with the composed profiles), *override* → t10 (break-glass
@@ -351,6 +353,7 @@ class Shield:
             container,
             profiles,
             security_deny=security_deny,
+            relay_only=relay_only,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -364,6 +367,7 @@ class Shield:
         profiles: list[str] | None = None,
         *,
         security_deny: Sequence[str] = (),
+        relay_only: Sequence[str] = (),
         provider_allow: Sequence[str] = (),
         project_allow: Sequence[str] = (),
         override: Sequence[str] = (),
@@ -383,6 +387,7 @@ class Shield:
             container,
             profiles,
             security_deny=security_deny,
+            relay_only=relay_only,
             provider_allow=provider_allow,
             project_allow=project_allow,
             override=override,
@@ -395,6 +400,7 @@ class Shield:
         profiles: list[str] | None = None,
         *,
         security_deny: Sequence[str] = (),
+        relay_only: Sequence[str] = (),
         provider_allow: Sequence[str] = (),
         project_allow: Sequence[str] = (),
         override: Sequence[str] = (),
@@ -439,6 +445,7 @@ class Shield:
                 container,
                 profiles,
                 security_deny=security_deny,
+                relay_only=relay_only,
                 provider_allow=provider_allow,
                 project_allow=project_allow,
                 override=override,

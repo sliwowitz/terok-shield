@@ -178,6 +178,7 @@ def test_pre_start_dispatches_and_logs(make_shield: ShieldHarnessFactory) -> Non
         "test-ctr",
         ["dev-standard"],
         security_deny=(),
+        relay_only=(),
         provider_allow=(),
         project_allow=(),
         override=(),
@@ -198,7 +199,13 @@ def test_pre_start_uses_default_profiles(
 
     harness.shield.pre_start("test-ctr")
     harness.mode.pre_start.assert_called_once_with(
-        "test-ctr", ["base"], security_deny=(), provider_allow=(), project_allow=(), override=()
+        "test-ctr",
+        ["base"],
+        security_deny=(),
+        relay_only=(),
+        provider_allow=(),
+        project_allow=(),
+        override=(),
     )
 
 
@@ -209,7 +216,13 @@ def test_pre_start_composes_no_profile_unless_named(make_shield: ShieldHarnessFa
 
     harness.shield.pre_start("test-ctr")
     harness.mode.pre_start.assert_called_once_with(
-        "test-ctr", [], security_deny=(), provider_allow=(), project_allow=(), override=()
+        "test-ctr",
+        [],
+        security_deny=(),
+        relay_only=(),
+        provider_allow=(),
+        project_allow=(),
+        override=(),
     )
 
 
@@ -230,6 +243,7 @@ def test_refresh_dispatches_and_logs(
         "test-ctr",
         ["base"],
         security_deny=(TEST_DOMAIN,),
+        relay_only=(),
         provider_allow=(),
         project_allow=(),
         override=(TEST_DOMAIN2,),
@@ -256,6 +270,7 @@ def test_reload_dispatches_logs_and_returns_the_posture_it_kept(
         "test-ctr",
         ["base"],
         security_deny=(),
+        relay_only=(),
         provider_allow=(),
         project_allow=(TEST_DOMAIN,),
         override=(TEST_DOMAIN2,),

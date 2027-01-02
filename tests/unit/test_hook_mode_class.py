@@ -7884,3 +7884,26 @@ def test_authoring_again_leaves_an_unchanged_resolv_conf_untouched(
 
     after = bundle.resolv_conf.stat()
     assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+
+@mock.patch("terok_shield.hooks.mode.HooksInstaller.check_setup", return_value=())
+def test_relay_names_are_not_security_denies_but_block_direct_access(
+    _has_hooks: mock.Mock,
+    make_hook_mode: HookModeHarnessFactory,
+    make_config: ConfigFactory,
+) -> None:
+    """The direct-access floor survives a restart and does not become a live grant."""
+    config = make_config()
+    harness = make_hook_mode(config=config)
+    harness.runner.run.return_value = _MODERN_PODMAN_INFO
+    harness.profiles.compose_profiles.return_value = []
+    bundle = StateBundle(config.state_dir)
+    harness.mode.pre_start("test", [], security_deny=[TEST_IP1], relay_only=[VAULT_HOST])
+    policy = bundle.read_effective()
+    assert [entry.target for entry in policy.relay_only] == [VAULT_HOST]
+    assert [entry.target for entry in policy.security_deny] == [TEST_IP1]
+    assert policy.deny_domains() == [VAULT_HOST]
+    assert policy.security_deny_targets() == [TEST_IP1, VAULT_HOST]
+    assert bundle.read_security_tier().refusal(VAULT_SUBDOMAIN)
+    harness.mode.refresh("test", [])
+    assert not bundle.read_effective().relay_only
