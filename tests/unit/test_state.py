@@ -37,6 +37,7 @@ from terok_shield.state import (
     read_name_resolution,
     recorded_container_id,
     recorded_dns_tier,
+    recorded_interception,
     recorded_rotation_risk,
     render_name_resolution,
     write_name_resolution,
@@ -195,6 +196,28 @@ def test_ensure_dirs_repairs_loose_existing_mode(tmp_path: Path) -> None:
 def test_read_denied_ips_empty_when_no_policy(tmp_path: Path) -> None:
     """``StateBundle.read_denied_ips()`` returns an empty set with no policy."""
     assert StateBundle(tmp_path).read_denied_ips() == set()
+
+
+@pytest.mark.parametrize("scope", ["providers", "all"])
+def test_recorded_interception(tmp_path: Path, scope: str) -> None:
+    """A missing marker is native; otherwise the first line records the scope."""
+    bundle = StateBundle(tmp_path)
+    bundle.ensure_dirs()
+    assert recorded_interception(tmp_path) == "off"
+    bundle.write_interception(scope, ["api.example.org"])
+    assert recorded_interception(tmp_path) == scope
+    bundle.write_interception("off", [])
+    assert recorded_interception(tmp_path) == "off"
+
+
+@pytest.mark.parametrize("marker", ["", "off", "unknown"])
+def test_invalid_recorded_interception(tmp_path: Path, marker: str) -> None:
+    """Do not mistake a damaged marker for a native container."""
+    bundle = StateBundle(tmp_path)
+    bundle.ensure_dirs()
+    bundle.interception.write_text(marker)
+    with pytest.raises(ValueError, match="Invalid recorded interception"):
+        recorded_interception(tmp_path)
 
 
 def test_read_dns_tier_none_when_unset(tmp_path: Path) -> None:

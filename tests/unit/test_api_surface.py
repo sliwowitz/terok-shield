@@ -52,6 +52,7 @@ EXPECTED_ALL = [
     "is_relay_host",
     "recorded_container_id",
     "recorded_dns_tier",
+    "recorded_interception",
     "recorded_rotation_risk",
     "user_hooks_dir_configured",
     "validate_project_allow",

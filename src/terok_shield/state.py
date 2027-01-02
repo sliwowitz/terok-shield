@@ -1623,9 +1623,13 @@ class StateBundle:
 
     def interception_scope(self) -> str:
         """Rebuilds must use the task's own scope, not the current caller's defaults."""
-        return (
-            self.interception.read_text().splitlines()[0] if self.interception.is_file() else "off"
-        )
+        try:
+            scope = self.interception.read_text().partition("\n")[0]
+        except FileNotFoundError:
+            return "off"
+        if scope not in ("providers", "all"):
+            raise ValueError(f"Invalid recorded interception mode: {scope!r}")
+        return scope
 
     def relay_routes(self) -> dict[str, bool]:
         """Reachable relay hosts mapped to whether they need a synthetic answer.
@@ -2168,6 +2172,11 @@ def recorded_dns_tier(state_dir: Path) -> DnsTier | None:
     so callers that only want the tier need not know the bundle layout.
     """
     return StateBundle(state_dir).read_dns_tier()
+
+
+def recorded_interception(state_dir: Path) -> str:
+    """Return the container's web interception scope, or ``off`` for a native bundle."""
+    return StateBundle(state_dir).interception_scope()
 
 
 def recorded_container_id(state_dir: Path) -> str | None:
