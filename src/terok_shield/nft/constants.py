@@ -17,6 +17,7 @@ TIER_SECURITY_DENY = "t20_security_deny"  # tier 20 — vault hosts + operator d
 TIER_PROVIDER_ALLOW = "t30_provider_allow"  # tier 30 — provider egress + curated lists
 TIER_PROJECT_ALLOW = "t40_project_allow"  # dnsmasq's answers on the live tier, policy elsewhere
 TIER_PROJECT_SEED = "t40_project_seed"  # policy on the live tier, separate from expiring answers
+SET_INTERCEPT = "relay_targets"  # DNS answers to intercept, never a grant
 SET_BYPASS_WINDOW = "bypass_window"  # timed allow-all (kernel-timeout elements)
 # The pinned allow: what the project's own allow list (t40) opens by exact
 # address.  Accepted below the deny set and above PRIVATE_RANGES, so it is how
@@ -26,6 +27,12 @@ SET_PINNED_PORT_ALLOW = "pinned_port_allow"  # address . port pairs, TCP and UDP
 
 # ── Network defaults ────────────────────────────────────
 # Used as parameter defaults in nft.py and re-exported by config.py.
+
+# The listener lives on both loopbacks inside the task netns. The synthetic
+# address is reserved for benchmarks (RFC 2544): only redirected TLS may use it.
+INTERCEPT_PORT = 9421
+RELAY_ADDRESS = "198.18.0.1"  # NOSONAR
+HTTPS_PORT = 443
 
 PASTA_DNS = "169.254.1.1"  # pasta default DNS forwarder (link-local)
 

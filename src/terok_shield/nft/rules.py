@@ -71,6 +71,8 @@ from .constants import (
     DOWN_LOG_PREFIX,
     ELEMENT_TIMEOUT_MAX_SECONDS,
     HARD_DENY_RANGES,
+    HTTPS_PORT,
+    INTERCEPT_PORT,
     NFLOG_GROUP,
     NFT_SET_TIMEOUT_DNSMASQ,
     NFT_TABLE,
@@ -79,7 +81,9 @@ from .constants import (
     PRIVATE_LOG_PREFIX,
     PRIVATE_RANGES,
     PRIVATE_RANGES_ADDED,
+    RELAY_ADDRESS,
     SET_BYPASS_WINDOW,
+    SET_INTERCEPT,
     SET_PINNED_ALLOW,
     SET_PINNED_PORT_ALLOW,
     TIER_OVERRIDE,
@@ -117,6 +121,11 @@ _INPUT_CHAIN = """\
     }"""
 
 
+# Direct connections to the transparent listener have no trustworthy
+# original destination. Only the later NAT hook may send traffic there.
+_LISTENER_GUARD = f'oifname "lo" tcp dport {INTERCEPT_PORT} drop'
+
+
 # ── RulesetBuilder ──────────────────────────────────────
 
 
@@ -138,6 +147,7 @@ class RulesetBuilder:
         gateway_v4: str = "",
         gateway_v6: str = "",
         set_timeout: str = "",
+        interception: str = "off",
     ) -> None:
         """Create a builder with validated DNS, gateway, and port config.
 
@@ -147,7 +157,11 @@ class RulesetBuilder:
             gateway_v4: IPv4 gateway address (e.g. slirp4netns ``10.0.2.2``).
             gateway_v6: IPv6 gateway address (e.g. slirp4netns ``fd00::2``).
             set_timeout: timeout for answers learned by dnsmasq (e.g. ``30m``).
+            interception: Transparent routing after the packet admission decision.
         """
+        if interception not in ("off", "providers"):
+            raise ValueError(f"Unknown interception mode: {interception!r}")
+        self._interception = interception
         dns = safe_ip(dns)
         for p in loopback_ports:
             _safe_port(p)
@@ -164,6 +178,7 @@ class RulesetBuilder:
             TIER_SECURITY_DENY,
             TIER_PROVIDER_ALLOW,
             *self._project_sets,
+            *((SET_INTERCEPT,) if interception == "providers" else ()),
             SET_BYPASS_WINDOW,
         )
 
@@ -188,6 +203,7 @@ class RulesetBuilder:
             self._range_reject(HARD_DENY_RANGES, PRIVATE_LOG_PREFIX),  # t00 absolute
             self._match(TIER_OVERRIDE, "accept", ALLOWED_LOG_PREFIX),  # t10 break-glass
             self._match(TIER_SECURITY_DENY, _REJECT, DENIED_LOG_PREFIX),  # t20 deny set
+            self._relay_admission(),
             self._pinned_accept(),  # the project's exact addresses, above RFC1918
             self._range_reject(PRIVATE_RANGES, PRIVATE_LOG_PREFIX),  # t20 RFC1918
             self._match(TIER_PROVIDER_ALLOW, "accept", ALLOWED_LOG_PREFIX),  # t30 provider
@@ -238,6 +254,7 @@ class RulesetBuilder:
             sections.extend(
                 (
                     self._match(TIER_OVERRIDE, "accept", ALLOWED_LOG_PREFIX),
+                    self._relay_admission(),
                     self._pinned_accept(),
                 )
             )
@@ -248,6 +265,7 @@ class RulesetBuilder:
                     self._range_reject(HARD_DENY_RANGES, PRIVATE_LOG_PREFIX),
                     self._match(TIER_OVERRIDE, "accept", ALLOWED_LOG_PREFIX),
                     self._match(TIER_SECURITY_DENY, _REJECT, DENIED_LOG_PREFIX),
+                    self._relay_admission(),
                     self._pinned_accept(),
                     self._range_reject(PRIVATE_RANGES, PRIVATE_LOG_PREFIX),
                 )
@@ -296,14 +314,19 @@ class RulesetBuilder:
 
         Only the split matters to rule order, not how long dnsmasq keeps an answer.
         """
-        if exact or self.live == has_project_seeds(nft_output):
+        if exact:
+            return self
+        live = has_project_seeds(nft_output)
+        interception = "providers" if "chain intercept_providers {" in nft_output else "off"
+        if live == self.live and interception == self._interception:
             return self
         return RulesetBuilder(
             dns=self._dns,
             loopback_ports=self._loopback_ports,
             gateway_v4=self._gateway_v4,
             gateway_v6=self._gateway_v6,
-            set_timeout="" if self.live else NFT_SET_TIMEOUT_DNSMASQ,
+            set_timeout=NFT_SET_TIMEOUT_DNSMASQ if live else "",
+            interception=interception,
         )
 
     def verify_up(self, nft_output: str, *, exact: bool = True) -> list[str]:
@@ -443,16 +466,55 @@ class RulesetBuilder:
         """Join non-empty rule sections with newlines."""
         return "\n".join(s for s in sections if s)
 
+    def _relay_admission(self) -> str:
+        """Only TLS may use the synthetic destination; t20 has already had its say."""
+        if self._interception == "off":
+            return ""
+        return (
+            f"        ip daddr {RELAY_ADDRESS} tcp dport {HTTPS_PORT} accept\n"
+            f"        ip daddr {RELAY_ADDRESS} {_REJECT}"
+        )
+
+    def _intercept_chain(self) -> str:
+        """Redirect only after filtering the original destination.
+
+        Conntrack runs at -200. Admission at mangle (-150) still sees the
+        original packet; dstnat (-100) runs only for an accepted connection.
+        Loopback and the host service maps are never public web traffic.
+        """
+        if self._interception == "off":
+            return ""
+        lines = [
+            f"    chain intercept_{self._interception} {{",
+            "        type nat hook output priority dstnat; policy accept;",
+            '        oifname "lo" return',
+        ]
+        lines.extend(
+            f"        {selector} tcp dport {HTTPS_PORT} redirect to :{INTERCEPT_PORT}"
+            for selector in self._intercept_targets()
+        )
+        return "\n".join([*lines, "    }", ""])
+
     @staticmethod
-    def _table(set_decls: str, output_body: str, *, policy: str) -> str:
+    def _intercept_targets() -> tuple[str, ...]:
+        """Which addresses take the relay, never which addresses are allowed."""
+        return (
+            f"ip daddr {RELAY_ADDRESS}",
+            f"ip daddr @{SET_INTERCEPT}_v4",
+            f"ip6 daddr @{SET_INTERCEPT}_v6",
+        )
+
+    def _table(self, set_decls: str, output_body: str, *, policy: str) -> str:
         """Wrap set declarations and an output-chain body into the managed table."""
+        priority = "filter" if self._interception == "off" else "mangle"
         return (
             f"table {NFT_TABLE} {{\n"
             f"{set_decls}\n\n"
             f"    chain output {{\n"
-            f"        type filter hook output priority filter; policy {policy};\n"
+            f"        type filter hook output priority {priority}; policy {policy};\n"
             f"{output_body}\n"
             f"    }}\n\n"
+            f"{self._intercept_chain()}"
             f"{_INPUT_CHAIN}\n"
             f"}}\n"
         )
@@ -465,7 +527,7 @@ class RulesetBuilder:
         """
         lines: list[str] = []
         for base in (*self._tier_sets, SET_PINNED_ALLOW):
-            timeout = self._set_timeout if base == TIER_PROJECT_ALLOW else ""
+            timeout = self._set_timeout if base in (TIER_PROJECT_ALLOW, SET_INTERCEPT) else ""
             timed = base in _TIMED_SETS
             lines.append(f"    {self._decl(f'{base}_v4', 'ipv4_addr', timeout, timed=timed)}")
             lines.append(f"    {self._decl(f'{base}_v6', 'ipv6_addr', timeout, timed=timed)}")
@@ -513,6 +575,12 @@ class RulesetBuilder:
         lp = self._loopback_port_rules(self._loopback_ports)
         if lp:
             lines.append(lp)
+        if self._interception != "off":
+            lines.insert(0, f"        {_LISTENER_GUARD}")
+            lines.extend(
+                f"        {selector} udp dport {HTTPS_PORT} {_REJECT}"
+                for selector in self._intercept_targets()
+            )
         return "\n".join(lines)
 
     @staticmethod
@@ -612,6 +680,13 @@ class RulesetBuilder:
         for chain in ("output", "input"):
             if f"chain {chain}" not in nft_output:
                 errors.append(f"{chain} chain missing")
+        if self._interception != "off":
+            if "type filter hook output priority mangle;" not in nft_output:
+                errors.append("interception must run after packet admission")
+            if " ".join(self._intercept_chain().split()) not in " ".join(nft_output.split()):
+                errors.append("missing or malformed interception chain")
+        elif "type nat hook output" in nft_output:
+            errors.append("unexpected interception chain")
         if expect_reject and "admin-prohibited" not in nft_output:
             errors.append("reject type missing")
         for base in self._tier_sets:
@@ -650,7 +725,7 @@ class RulesetBuilder:
                     del pending[: place + 1]
                 elif exact or not (rule.refuses or (not guarded and rule.opens_control_plane)):
                     errors.append(f"{name} chain: unexpected or misplaced rule: {rule}")
-                guarded = guarded or rule.refuses
+                guarded = guarded or (rule.refuses and str(rule) != _LISTENER_GUARD)
             errors.extend(
                 f"{name} chain: reject missing or misplaced: {rule}"
                 for rule in (*missing, *pending)

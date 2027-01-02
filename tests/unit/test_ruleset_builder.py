@@ -8,6 +8,11 @@ import pytest
 from terok_shield.nft.constants import (
     BLOCKED_LOG_PREFIX,
     DOWN_LOG_PREFIX,
+    HTTPS_PORT,
+    INTERCEPT_PORT,
+    RELAY_ADDRESS,
+    SET_INTERCEPT,
+    TIER_SECURITY_DENY,
 )
 from terok_shield.nft.rules import RulesetBuilder
 
@@ -189,3 +194,38 @@ class TestRulesetBuilderAddElementsDual:
         assert f"t40_project_seed_v4 {{ {TEST_IP1} }}" in result
         assert f"t40_project_seed_v6 {{ {IPV6_CLOUDFLARE} }}" in result
         assert "t40_project_allow" not in result
+
+
+@pytest.mark.parametrize("down", [False, True])
+def test_interception_follows_admission_and_protects_listener(down: bool) -> None:
+    builder = RulesetBuilder(interception="providers", loopback_ports=(INTERCEPT_PORT,))
+    table = builder.build_down() if down else builder.build_up()
+    verify = builder.verify_down if down else builder.verify_up
+    assert not verify(table)
+    reader = RulesetBuilder()
+    classify = reader.verify_down if down else reader.verify_up
+    assert not classify(table, exact=False)
+    assert table.index(f"tcp dport {INTERCEPT_PORT} drop") < table.index('oifname "lo" accept')
+    assert table.index(f"@{TIER_SECURITY_DENY}_v4") < table.index(
+        f"ip daddr {RELAY_ADDRESS} tcp dport {HTTPS_PORT} accept"
+    )
+    assert "priority mangle;" in table
+    assert "type nat hook output priority dstnat;" in table
+    for family in ("v4", "v6"):
+        assert (
+            f"@{SET_INTERCEPT}_{family} tcp dport {HTTPS_PORT} redirect to :{INTERCEPT_PORT}"
+            in table
+        )
+        assert f"@{SET_INTERCEPT}_{family} udp dport {HTTPS_PORT} reject" in table
+    for broken in (
+        table.replace("priority mangle;", "priority filter;"),
+        table.replace("redirect", "return"),
+        table.replace(f"tcp dport {INTERCEPT_PORT} drop", "accept"),
+    ):
+        assert verify(broken)
+
+
+def test_native_has_no_redirect_and_unknown_mode_is_refused() -> None:
+    assert "redirect" not in RulesetBuilder().build_up()
+    with pytest.raises(ValueError, match="interception"):
+        RulesetBuilder(interception="unknown")

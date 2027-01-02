@@ -37,6 +37,7 @@ from .config import (
     ShieldRuntime,
     ShieldState,
 )
+from .nft.constants import INTERCEPT_PORT, RELAY_ADDRESS
 from .paths import HOOK_ENTRYPOINT_NAME
 from .policy import Action, parse_policy, port_of, validate_project_allow, validate_target
 from .state import (
@@ -953,8 +954,10 @@ __all__ = [
     "HarvestEntry",
     "HarvestReport",
     "HooksInstaller",
+    "INTERCEPT_PORT",
     "OverrideRevocation",
     "PrivateRangeRefusal",
+    "RELAY_ADDRESS",
     "RotationRisk",
     "SecurityTierRefusal",
     "Shield",
