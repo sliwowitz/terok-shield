@@ -45,6 +45,7 @@ EXPECTED_ALL = [
     "ShieldRefusal",
     "ShieldRuntime",
     "ShieldState",
+    "allows_http",
     "ensure_user_hooks_dir_configured",
     "recorded_container_id",
     "recorded_dns_tier",

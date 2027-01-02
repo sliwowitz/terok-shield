@@ -82,6 +82,7 @@ from .policy import (
     parse_policy,
     render_policy,
     render_target,
+    validate_target,
 )
 from .resources._oci_state import (
     DNSMASQ_BIN_FILE_NAME,
@@ -133,6 +134,21 @@ def _read_resolved_addresses(cache: Path, *, denied_names: set[str] | None = Non
 def _bare_name(name: str) -> str:
     """*name* the way the name matchers compare it: lowercase, no trailing dot, no ``*.``."""
     return name.strip().lower().rstrip(".").removeprefix("*.")
+
+
+def _under(host: str, domain: str) -> bool:
+    """Match a normalized host as dnsmasq does: apex or a label below it."""
+    base = _bare_name(domain)
+    return host == base or host.endswith(f".{base}")
+
+
+def _matches_host(target: str, host: str, literal: bool) -> bool:
+    """Match a single authority exactly, or a literal against a network."""
+    if literal:
+        return is_ip(target) and ipaddress.ip_address(host) in ipaddress.ip_network(
+            target, strict=False
+        )
+    return _bare_name(target) == host
 
 
 def _nft_spelling(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> str:
@@ -707,6 +723,49 @@ class EffectivePolicy:
         """
         return _dedup([*self.override_domains(now), *self.port_allow_domains()])
 
+    def admits_http(
+        self,
+        host: str,
+        address: str,
+        port: int,
+        *,
+        denied_addresses: Iterable[str],
+        project_resolution: Mapping[str, Sequence[str]],
+    ) -> bool:
+        """Check the authority on an already packet-filtered web connection.
+
+        An admitted address alone does not grant every name on it. Use the
+        same tier projections as nft and dnsmasq: a live deny is not just a
+        missing allow, and a port grant pins both the port and the address.
+        """
+        literal = is_ip(host)
+        if literal and _canonical_ip(host) != address:
+            return False
+        if any(_matches_host(entry.target, host, literal) for entry in self.active_override()):
+            return True
+        if SecurityTier(addresses=tuple(denied_addresses)).address_refusing(address):
+            return False
+        if literal:
+            return any(_matches_host(net, host, literal) for net in self.effective_ips()) or any(
+                entry.port == port and _matches_host(entry.target, host, literal)
+                for entry in self.pinned_entries()
+            )
+        # dnsmasq's longest suffix wins; a tie goes to the deny.
+        floor = max(
+            (len(_bare_name(name)) for name in self.deny_domains() if _under(host, name)),
+            default=0,
+        )
+        if any(
+            len(_bare_name(name)) > floor and _under(host, name) for name in self.dnsmasq_domains()
+        ):
+            return True
+        return len(host) > floor and any(
+            entry.port == port
+            and entry.target == host
+            and address in project_resolution.get(host, ())
+            for entry in self.pinned_entries()
+        )
+
     def rotation_risk(self, tier: DnsTier, now: float | None = None) -> RotationRisk | None:
         """The names *tier* pins to resolved addresses, by kind; ``None`` when there are none.
 
@@ -1030,8 +1089,7 @@ class SecurityTier:
         """The tier's name that refuses *name* — that very name, or a domain above it."""
         wanted = _bare_name(name)
         for entry in self.names:
-            base = _bare_name(entry)
-            if wanted == base or wanted.endswith(f".{base}"):
+            if _under(wanted, entry):
                 return entry
         return None
 
@@ -1991,6 +2049,34 @@ class StateBundle:
         self.state_dir.chmod(STATE_DIR_MODE)
         self.policy_dir.mkdir(parents=True, exist_ok=True)
         self.policy_dir.chmod(STATE_DIR_MODE)
+
+
+def allows_http(state_dir: Path, host: str, address: str, port: int) -> bool:
+    """Recheck a web authority against the task's current policy, without DNS.
+
+    *address* and *port* must be the original destination of an admitted
+    connection, not a client's claim. The caller must connect to that same
+    address. This extra check never grants a new connection through the
+    firewall. A timed packet bypass is not a hostname grant.
+    """
+    host = host.lower().removesuffix(".")
+    try:
+        validate_target(host)
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if "*" in host or "/" in host or "%" in address or not ip.is_global or ip.is_multicast:
+        return False
+    bundle = StateBundle(state_dir)
+    if _never_overridden(address, bundle.host_loopback()):
+        return False
+    return bundle.read_effective().admits_http(
+        host,
+        str(ip),
+        port,
+        denied_addresses=bundle.read_denied_ips(),
+        project_resolution=read_name_resolution(bundle.project_resolved) or {},
+    )
 
 
 def recorded_dns_tier(state_dir: Path) -> DnsTier | None:
