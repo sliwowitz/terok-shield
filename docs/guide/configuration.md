@@ -40,7 +40,9 @@ Each container gets an isolated state bundle under `containers/`:
     └── my-container/
         ├── policy/                 # v15 tiered +/- policy, one file per tier set
         │   ├── 10-override         #   → nft set t10_override (break-glass allow)
-        │   ├── 20-security-deny    #   → nft set t20_security_deny (vault hosts + operator deny)
+        │   ├── 20-security-deny    #   → nft set t20_security_deny
+        │   ├── 20-relay-only       #   → same deny set, but eligible to use a relay
+        │   ├── interception        #   optional scope and exact API hostnames
         │   ├── 30-provider-allow   #   → nft set t30_provider_allow (provider egress)
         │   ├── 40-project-allow    #   → t40 (project allowlist)
         │   └── live                #   Runtime allow/deny overlay (+/- lines)
@@ -70,7 +72,9 @@ Each container gets an isolated state bundle under `containers/`:
 | `ruleset.nft` | `pre_start()` | Pre-generated nft ruleset applied by the hook (gateways baked in; only the overrides that never expire) |
 | `override.expiry` | `pre_start()` | Expiring override addresses with absolute deadlines; the hook times each one when it applies the ruleset |
 | `policy/10-override` | `pre_start()` / `override()` / `revoke_override()` | Break-glass allow tier (`t10_override`); a line's `%expires` is its kernel-enforced expiry |
-| `policy/20-security-deny` | `pre_start()` / `deny()` | Vault-host + operator deny tier (`t20_security_deny`) |
+| `policy/20-security-deny` | `pre_start()` / `deny()` | Security deny tier (`t20_security_deny`) |
+| `policy/20-relay-only` | `pre_start()` | Direct-access denies, also in `t20_security_deny` |
+| `policy/interception` | `pre_start()` | Scope and API names for an external transparent listener; absent by default |
 | `policy/30-provider-allow` | `pre_start()` | Provider-egress allow tier (`t30_provider_allow`) |
 | `policy/40-project-allow` | `pre_start()` | Project allowlist tier (t40) — authored domains and IPs |
 | `policy/live` | `allow()` / `deny()` | Runtime allow/deny overlay (`+`/`-` lines; a later verdict flips an earlier one) |
@@ -138,6 +142,35 @@ captured search path instead.
 | `TEROK_SHIELD_CONFIG_DIR` | Override config directory location |
 | `XDG_STATE_HOME` | XDG state base (default: `~/.local/state`) |
 | `XDG_CONFIG_HOME` | XDG config base (default: `~/.config`) |
+
+## Transparent web routing (experimental Python API)
+
+By default, `Shield.pre_start()` never redirects a connection. A `relay_only`
+name is denied direct access like a `security_deny` name, without requiring
+a proxy. Callers providing their own trusted per-task listener can opt in
+at launch, passing the same arguments on `refresh()` and `reload()`:
+
+- `interception="providers"` routes TCP 443 for exact `relay_hosts`. A host
+  also in `relay_only` gets a synthetic A record (`RELAY_ADDRESS`) while its
+  real addresses stay denied. A shared-domain host resolves normally;
+  dnsmasq records its answers in separate routing sets. This opens intercepted
+  TLS only, not SSH or unrestricted access to every name on the same address.
+- `interception="all"` additionally routes admitted public TCP 80 and 443.
+  Host-service and explicit private-network grants stay direct. New UDP 443
+  traffic is refused for intercepted targets so QUIC cannot silently bypass
+  the listener. Other ports are not a web inspection boundary.
+
+Both require `dnsmasq-live` and a shared task network namespace. The output
+filter runs after conntrack but before destination NAT. Rejected packets
+never reach the listener. Admitted connections are redirected to the task's
+loopback `INTERCEPT_PORT`; an absent listener does not create a direct route.
+
+Shield does not terminate TLS or manage credentials. A listener must check
+the original destination from the accepted socket, validate the authority
+and SNI on every request, and consult `is_relay_host()` before credentialed
+routing. For ordinary traffic, call `allows_http()` and dial only the original
+address. A synthetic address is never an upstream destination. These checks
+apply even to a connection admitted through a timed packet bypass.
 
 ## OCI annotations
 

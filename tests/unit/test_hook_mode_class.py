@@ -7965,3 +7965,15 @@ def test_interception_refuses_degraded_dns_and_wildcard_routes(
         bundle.write_interception("providers", [f"*.{TEST_DOMAIN}"])
     with pytest.raises(ValueError, match="interception mode"):
         bundle.write_interception("unknown", [])
+
+
+def test_interception_scope_survives_rebuilds_and_stops_with_the_relay(
+    make_hook_mode: HookModeHarnessFactory, make_config: ConfigFactory
+) -> None:
+    harness, bundle = _authoring_harness(make_hook_mode, make_config, DnsTier.DNSMASQ_LIVE)
+    harness.mode.refresh("test", [], interception="all", relay_hosts=[TEST_DOMAIN])
+    assert "chain intercept_all" in bundle.ruleset.read_text()
+    assert "chain intercept_all" in harness.mode._container_ruleset("test").build_down()
+    harness.mode.refresh("test", [])
+    assert "redirect" not in bundle.ruleset.read_text()
+    assert not is_relay_host(bundle.state_dir, TEST_DOMAIN)

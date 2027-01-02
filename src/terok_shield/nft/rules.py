@@ -71,6 +71,7 @@ from .constants import (
     DOWN_LOG_PREFIX,
     ELEMENT_TIMEOUT_MAX_SECONDS,
     HARD_DENY_RANGES,
+    HTTP_PORT,
     HTTPS_PORT,
     INTERCEPT_PORT,
     NFLOG_GROUP,
@@ -160,7 +161,7 @@ class RulesetBuilder:
             set_timeout: timeout for answers learned by dnsmasq (e.g. ``30m``).
             interception: Transparent routing after the packet admission decision.
         """
-        if interception not in ("off", "providers"):
+        if interception not in ("off", "providers", "all"):
             raise ValueError(f"Unknown interception mode: {interception!r}")
         self._interception = interception
         dns = safe_ip(dns)
@@ -179,7 +180,7 @@ class RulesetBuilder:
             TIER_SECURITY_DENY,
             TIER_PROVIDER_ALLOW,
             *self._project_sets,
-            *((SET_INTERCEPT,) if interception == "providers" else ()),
+            *((SET_INTERCEPT,) if interception != "off" else ()),
             SET_BYPASS_WINDOW,
         )
 
@@ -320,7 +321,14 @@ class RulesetBuilder:
         if exact:
             return self
         live = has_project_seeds(nft_output)
-        interception = "providers" if "chain intercept_providers {" in nft_output else "off"
+        interception = next(
+            (
+                scope
+                for scope in ("providers", "all")
+                if f"chain intercept_{scope} {{" in nft_output
+            ),
+            "off",
+        )
         if live == self.live and interception == self._interception:
             return self
         return RulesetBuilder(
@@ -500,10 +508,22 @@ class RulesetBuilder:
             "        type nat hook output priority dstnat; policy accept;",
             '        oifname "lo" return',
         ]
-        lines.extend(
-            f"        {selector} tcp dport {HTTPS_PORT} redirect to :{INTERCEPT_PORT}"
-            for selector in self._intercept_targets()
-        )
+        if self._interception == "all":
+            # Never translate an explicit LAN grant, slirp gateway, or
+            # pasta's host-loopback map into host-namespace dial authority.
+            lines.extend(
+                f"        {'ip' if _is_v4(net) else 'ip6'} daddr {net} return"
+                for net in (*HARD_DENY_RANGES, *PRIVATE_RANGES)
+            )
+            lines.extend(
+                f"        tcp dport {port} redirect to :{INTERCEPT_PORT}"
+                for port in (HTTP_PORT, HTTPS_PORT)
+            )
+        else:
+            lines.extend(
+                f"        {selector} tcp dport {HTTPS_PORT} redirect to :{INTERCEPT_PORT}"
+                for selector in self._intercept_targets()
+            )
         return "\n".join([*lines, "    }", ""])
 
     @staticmethod
@@ -584,10 +604,13 @@ class RulesetBuilder:
             lines.append(lp)
         if self._interception != "off":
             lines.insert(0, f"        {_LISTENER_GUARD}")
-            lines.extend(
-                f"        {selector} udp dport {HTTPS_PORT} {_REJECT}"
-                for selector in self._intercept_targets()
-            )
+            if self._interception == "all":
+                lines.append(f"        udp dport {HTTPS_PORT} {_REJECT}")
+            else:
+                lines.extend(
+                    f"        {selector} udp dport {HTTPS_PORT} {_REJECT}"
+                    for selector in self._intercept_targets()
+                )
         return "\n".join(lines)
 
     @staticmethod

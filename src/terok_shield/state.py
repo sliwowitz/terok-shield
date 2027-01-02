@@ -1610,7 +1610,7 @@ class StateBundle:
 
     def write_interception(self, scope: str, hosts: Sequence[str]) -> None:
         """Publish the routes as one file. Wildcards are never API authorities."""
-        if scope not in ("off", "providers"):
+        if scope not in ("off", "providers", "all"):
             raise ValueError(f"Unknown interception mode: {scope!r}")
         if scope == "off":
             self.interception.unlink(missing_ok=True)

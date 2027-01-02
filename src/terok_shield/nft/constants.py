@@ -32,6 +32,7 @@ SET_PINNED_PORT_ALLOW = "pinned_port_allow"  # address . port pairs, TCP and UDP
 # address is reserved for benchmarks (RFC 2544): only redirected TLS may use it.
 INTERCEPT_PORT = 9421
 RELAY_ADDRESS = "198.18.0.1"  # NOSONAR
+HTTP_PORT = 80
 HTTPS_PORT = 443
 
 PASTA_DNS = "169.254.1.1"  # pasta default DNS forwarder (link-local)

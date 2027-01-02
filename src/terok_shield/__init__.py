@@ -343,7 +343,8 @@ class Shield:
 
         Transparent routing is opt-in. With *interception* set to
         "providers", only the API endpoints in *relay_hosts* and their
-        shared addresses go to the listener. It must recheck the authority
+        shared addresses go to the listener. "all" includes every admitted
+        public web destination. The listener must recheck the authority
         at the application layer, including on every reused connection.
 
         Only t40 is pinned: an entry there that names a private address,

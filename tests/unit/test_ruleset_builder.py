@@ -8,8 +8,11 @@ import pytest
 from terok_shield.nft.constants import (
     BLOCKED_LOG_PREFIX,
     DOWN_LOG_PREFIX,
+    HARD_DENY_RANGES,
+    HTTP_PORT,
     HTTPS_PORT,
     INTERCEPT_PORT,
+    PRIVATE_RANGES,
     RELAY_ADDRESS,
     SET_INTERCEPT,
     TIER_SECURITY_DENY,
@@ -229,3 +232,22 @@ def test_native_has_no_redirect_and_unknown_mode_is_refused() -> None:
     assert "redirect" not in RulesetBuilder().build_up()
     with pytest.raises(ValueError, match="interception"):
         RulesetBuilder(interception="unknown")
+
+
+@pytest.mark.parametrize("down", [False, True])
+def test_all_intercepts_admitted_public_web_only(down: bool) -> None:
+    builder = RulesetBuilder(interception="all")
+    table = builder.build_down() if down else builder.build_up()
+    verify = builder.verify_down if down else builder.verify_up
+    assert not verify(table)
+    reader = RulesetBuilder()
+    classify = reader.verify_down if down else reader.verify_up
+    assert not classify(table, exact=False)
+    output, _, nat = table.partition("chain intercept_all {")
+    assert f"udp dport {HTTPS_PORT} reject" in output
+    assert "redirect" not in output
+    for target in (*HARD_DENY_RANGES, *PRIVATE_RANGES):
+        assert nat.index(f"daddr {target} return") < nat.index("redirect")
+    assert nat.count("redirect") == 2
+    for port in (HTTP_PORT, HTTPS_PORT):
+        assert f"tcp dport {port} redirect to :{INTERCEPT_PORT}" in nat
